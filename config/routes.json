@@ -74,8 +74,7 @@
       "--output-format",
       "json",
       "--model",
-      "gemini-4-hydrogen-medium",
-      "--dangerously-skip-permissions"
+      "gemini-4-hydrogen-medium"
     ],
     "extract": "agy-json",
     "default_timeout": 2400,
@@ -105,8 +104,7 @@
       "--output-format",
       "json",
       "--model",
-      "gemini-4-hydrogen-low",
-      "--dangerously-skip-permissions"
+      "gemini-4-hydrogen-low"
     ],
     "extract": "agy-json",
     "default_timeout": 2400,
@@ -135,8 +133,7 @@
       "--output-format",
       "json",
       "--model",
-      "gemini-4-hydrogen-high",
-      "--dangerously-skip-permissions"
+      "gemini-4-hydrogen-high"
     ],
     "extract": "agy-json",
     "default_timeout": 2400,
@@ -166,8 +163,7 @@
       "--output-format",
       "json",
       "--model",
-      "gemini-4-hydrogen-xhigh",
-      "--dangerously-skip-permissions"
+      "gemini-4-hydrogen-xhigh"
     ],
     "extract": "agy-json",
     "default_timeout": 2400,
@@ -197,8 +193,7 @@
       "--output-format",
       "json",
       "--model",
-      "gemini-3.8-flash-low",
-      "--dangerously-skip-permissions"
+      "gemini-3.8-flash-low"
     ],
     "extract": "agy-json",
     "default_timeout": 2400,
@@ -228,8 +223,7 @@
       "--output-format",
       "json",
       "--model",
-      "gemini-3.8-flash-medium",
-      "--dangerously-skip-permissions"
+      "gemini-3.8-flash-medium"
     ],
     "extract": "agy-json",
     "default_timeout": 2400,
@@ -260,8 +254,7 @@
       "--output-format",
       "json",
       "--model",
-      "gemini-3.8-flash-high",
-      "--dangerously-skip-permissions"
+      "gemini-3.8-flash-high"
     ],
     "extract": "agy-json",
     "default_timeout": 2400,

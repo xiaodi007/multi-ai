@@ -322,7 +322,7 @@ fn print_help(topic: Option<&str>, legacy: Option<&str>) -> Result<()> {
             "材料快照：\n  multi-ai pack --root DIR --input FILE --scope DIR --outdir NEW-DIR\n委派：\n  multi-ai delegate investigate kimi-cli-default --packet DIR --prompt-file TASK --outdir DIR --fallback grok-cli\n  multi-ai delegate extract deepseek-flash --packet DIR --prompt-file TASK --outdir DIR --resume --json\n角色：investigate|extract|challenge；--timeout 默认300秒（含备援）。\n--input/--scope/--fallback 可重复；默认stdout短交接，完整报告路径随结果返回。\n调查只开放快照的list/search/read；doctor展示隔离与版本可用性。\npack输出必须是新目录，快照immutable；--resume只复用身份完整匹配结果。"
         );
         println!(
-            "实施：\n  multi-ai delegate implement codex-cli --cwd WORKTREE --prompt-file BRIEF --out SUMMARY [--timeout SECONDS] [--path-prepend DIR] [--allow-dirty] [--network] [--watch PATH] [--preflight]\n  multi-ai delegate implement claude-kimi-ro-cli ...  # 任一 anthropic_provider 通路：受控 --restricted＋Claude Code 沙箱，禁写 .git，无 --network\n仅macOS；cwd须为Git工作树顶层，默认拒绝未提交修改；SUMMARY置于cwd之外。\n固定受控workspace-write；--network允许命令访问任意网络地址，网络写入无法事后核对。运行前后记录HEAD/status/文件变化；不提交，不支持resume。 "
+            "实施：\n  multi-ai delegate implement codex-cli --cwd WORKTREE --prompt-file BRIEF --out SUMMARY [--timeout SECONDS] [--path-prepend DIR] [--allow-dirty] [--network] [--watch PATH] [--preflight]\n  multi-ai delegate implement claude-kimi-ro-cli ...  # 任一 anthropic_provider 通路：受控 --restricted＋Claude Code 沙箱，禁写 .git，无 --network\n  multi-ai delegate implement agy-cli ...  # agy 1.5.19，Gemini 只改文件，禁命令，无 --network，联网工具不可控\n仅macOS；cwd须为Git工作树顶层，默认拒绝未提交修改；SUMMARY置于cwd之外。\nCodex 固定受控 workspace-write；--network 仅 Codex 支持，允许命令访问任意网络地址，网络写入无法事后核对。运行前后记录HEAD/status/文件变化；不提交，不支持resume。 "
         );
     } else if legacy == Some("llm-run") || topic == Some("text") {
         println!(
@@ -351,6 +351,7 @@ fn find_executable(command: &str, config: &Config) -> Option<PathBuf> {
 }
 fn doctor(config: &Config, args: &Args) -> Result<i32> {
     let mut rows = Vec::new();
+    let mut versions = crate::implement::VersionCache::default();
     let only = args.all("only");
     for name in &only {
         config.route(name, false)?;
@@ -361,7 +362,7 @@ fn doctor(config: &Config, args: &Args) -> Result<i32> {
         }
         let mut row =
             json!({"route":route.id,"pool":route.pool,"family":route.family,"live_checked":false});
-        row["delegation"] = crate::delegate::capability(config, route);
+        row["delegation"] = crate::delegate::capability_with_versions(config, route, &mut versions);
         if let Some(alias) = &route.api_alias {
             let meta = config.alias_metadata(alias, &Args::default())?;
             let provider = meta["provider"].as_str().context("provider missing")?;
@@ -402,9 +403,12 @@ fn version_warnings(rows: &[Value]) -> Vec<String> {
         .filter_map(|row| {
             let d = &row["delegation"];
             let (actual, expected) = (d["version"].as_str()?, d["validated_version"].as_str()?);
+            let revalidate = d["revalidate"]
+                .as_str()
+                .unwrap_or("cargo test --locked --test delegate_cli installed_ -- --ignored");
             seen.insert((actual.to_owned(), expected.to_owned())).then(|| {
                 format!(
-                    "{} 等通路的受限委派已停用：本机 {actual}，已验收 {expected}。重新验收：cargo test --locked --test delegate_cli installed_ -- --ignored（见 docs/CLI-ISOLATION.md）",
+                    "{} 等通路的受限委派已停用：本机 {actual}，已验收 {expected}。重新验收：{revalidate}（见 docs/CLI-ISOLATION.md）",
                     row["route"].as_str().unwrap_or("-")
                 )
             })
@@ -578,9 +582,11 @@ async fn main_entry_inner(argv: Vec<String>) -> Result<i32> {
         "recommend" => crate::scorecard::recommend_command(&config, &args),
         "routes" => {
             let mut value = config.public_routes(args.get("task-type"))?;
+            let mut versions = crate::implement::VersionCache::default();
             for entry in value.as_array_mut().context("routes not array")? {
                 let route = config.route(entry["id"].as_str().unwrap(), false)?;
-                entry["capabilities"]["delegation"] = crate::delegate::capability(&config, &route);
+                entry["capabilities"]["delegation"] =
+                    crate::delegate::capability_with_versions(&config, &route, &mut versions);
             }
             if args.has("json") {
                 runtime::stdout_line(format_args!("{}", serde_json::to_string_pretty(&value)?))?;
@@ -590,8 +596,21 @@ async fn main_entry_inner(argv: Vec<String>) -> Result<i32> {
                     "ROUTE", "POOL", "FAMILY"
                 ))?;
                 for route in value.as_array().context("route list is not an array")? {
+                    let delegation = &route["capabilities"]["delegation"];
+                    let implementation = if delegation["roles"] == json!(["implement"]) {
+                        if delegation["available"] == true {
+                            " [implement: ready to attempt]".into()
+                        } else {
+                            format!(
+                                " [implement: unavailable — {}]",
+                                delegation["reason"].as_str().unwrap_or("unknown")
+                            )
+                        }
+                    } else {
+                        String::new()
+                    };
                     runtime::stdout_line(format_args!(
-                        "{:<24} {:<17} {:<13} {} / {}{}{}",
+                        "{:<24} {:<17} {:<13} {} / {}{}{}{}",
                         route["id"].as_str().unwrap_or("?"),
                         route["pool"].as_str().unwrap_or("?"),
                         route["family"].as_str().unwrap_or("?"),
@@ -602,7 +621,8 @@ async fn main_entry_inner(argv: Vec<String>) -> Result<i32> {
                             .map_or_else(String::new, |guide| format!(" / {guide}")),
                         route["guidance"]["sunset"]
                             .as_str()
-                            .map_or_else(String::new, |date| format!(" [计划下线 {date}]"))
+                            .map_or_else(String::new, |date| format!(" [计划下线 {date}]")),
+                        implementation,
                     ))?;
                 }
             }

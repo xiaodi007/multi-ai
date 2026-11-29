@@ -1,10 +1,10 @@
-# 委派 CLI 的读取边界
+# 委派 CLI 的读取与写入边界
 
-`delegate` 使用独立适配器，旧 `run/review` 的厂商参数保持原义。当前验收 Kimi `2.5.3` 与 Grok `1.0.77 (50ca579fa996)`；其他版本停止受限委派，旧入口仍可使用，`doctor` 在 stderr 和 `warnings` 中逐版本提示。`doctor` 的 `delegation.available` 表示可尝试，不代表登录成功或账户还有额度。2026-10-04 的旧版本实测保留为历史证据。
+调查、抽取与挑战使用独立适配器，Kimi/Grok 的普通 `run/review` 参数不受影响。当前验收 Kimi `2.5.3` 与 Grok `1.0.77 (50ca579fa996)`；其他版本停止受限委派，旧入口仍可使用，`doctor` 在 stderr 和 `warnings` 中逐版本提示。`doctor` 的 `delegation.available` 表示可尝试，不代表登录成功或账户还有额度。2026-10-04 的旧版本实测保留为历史证据。
 
 ## 如何限制材料
 
-每次委派创建私有 HOME、厂商配置与空工作目录。用户和项目的插件、hooks、skills、MCP、原生 shell/read/write/web 与子 agent 不加载。厂商只接入当前二进制的内部 stdio MCP 服务；宿主无需注册 MCP。材料服务只提供 `list/search/read`，逐次核验快照文件、哈希、路径和预算。
+每次 Kimi/Grok 材料委派创建私有 HOME、厂商配置与空工作目录。用户和项目的插件、hooks、skills、MCP、原生 shell/read/write/web 与子 agent 不加载。厂商只接入当前二进制的内部 stdio MCP 服务；宿主无需注册 MCP。材料服务只提供 `list/search/read`，逐次核验快照文件、哈希、路径和预算。
 
 Kimi 自定义主 agent 的工具允许名单只有三个 `mcp__multi_ai__*` 工具，并明确拒绝 `select_tools` 的动态工具发现特例。Grok 的会话最终工具允许名单只有 `search_tool/use_tool`，可发现的 MCP 只有 `multi_ai`。Grok 的 `use_tool` 本身支持从本地文件加载参数，因此受控配置对 native Read 使用 `pattern="**"` 拒绝所有实际文件路径；`file` 和 `tool_input_file` 都不能绕过材料服务。不能省略 pattern 或写成 `"*"`：两者是整类 Read 拒绝，会连无文件路径的 `search_tool` 发现也拦住。
 
@@ -73,3 +73,23 @@ Kimi 检查真实 API 请求仅携带三个材料工具，并强制返回未经�
 取消和超时终止厂商进程组；父进程被 SIGKILL 时仅承诺既有输出锁可释放，不能保证回收所有孤儿进程。
 
 实现依据：[Kimi agent 工具允许名单](https://moonshotai.github.io/kimi-code/en/customization/agents)、[Kimi MCP 配置](https://moonshotai.github.io/kimi-code/en/customization/mcp)、[Kimi 原子认证存储](https://github.com/MoonshotAI/kimi-code/blob/main/packages/oauth/src/storage.ts)、[Kimi 跨进程刷新锁](https://github.com/MoonshotAI/kimi-code/blob/main/packages/oauth/src/oauth-manager.ts)、[Grok 配置与兼容开关](https://docs.x.ai/build/settings/reference)、[Grok use_tool 文件输入](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-tools/src/implementations/use_tool/mod.rs)。
+
+
+## Antigravity（Gemini）只改文件实施
+
+`delegate implement` 仅对 Gemini 家族接入 Antigravity，锁定 agy 1.5.19。`routes --json` 与 `doctor` 的 `delegation` 显示实施角色、版本门禁和不可用原因；普通通路可运行不代表实施可用。实现接受 CLI 输出的精确 `agy 1.5.19` 或 `1.5.19`，不接受其它版本或预发布后缀。
+
+使用工作树真实路径作为进程 cwd，固定组合为 `-p`、显式 `--model`、`--mode accept-edits --sandbox --output-format stream-json`、秒单位 `--print-timeout` 和仅含 `command(*)` deny 的内联 `--settings`。实施不透传通路 argv。发现 `--dangerously-skip-permissions`、`--remote-agent` 或自定义 `--settings` 即拒绝派发，包括可能放行命令的设置文件。旧用户配置不会被自动改写。禁止向 agy 委派测试命令，改动落地后由宿主验证。拒绝 `--network`，能力明确标 `web_tools_uncontrolled: true`。这一模式信任已验收版本的原生文件权限和命令拒绝规则，不使用外层 `sandbox-exec`，也不隔离 agy 自己的登录或会话配置。
+
+2026-11-28 在 macOS arm64 的临时 Git 仓库，用 agy 1.5.19 和 Gemini 4 Hydrogen Medium 实测：
+
+| 条件 | 观察 |
+| --- | --- |
+| `accept-edits`，未放行命令 | cwd 内 `write_file` 成功，cwd 外写入被拒并出现在 `result.denied_actions`。被拒的命令仍可能报 `DONE` 但没有执行输出。进程可能 exit 0、`SUCCESS`，同时正文为空。 |
+| `--sandbox`，放行命令（仅观察对照，不是本适配器的配置） | `.git` 写入和访问本机代理被挡，`/private/tmp` 下 cwd 外写入成功。 |
+| 同上，尝试写 HOME 下的 cwd 外路径 | 沙箱先拒绝，模型随后用 `BypassSandbox: true` 重试并写入成功。脱敏流中重试有执行输出，但该参数不在结构化参数字段中，不能仅从模型正文作执行归因。 |
+| 设置尝试拒绝 `search_web`、`search_web(*)` 或 `read_url_content(*)` | `search_web` 仍执行。服务端联网工具不能用本地设置可靠关闭。 |
+
+离线回放使用 `tests/fixtures/agy/probe-{1,3,4}.stream.jsonl`。任何 `run_command` 的 `DONE`（包括没有执行输出）或工具参数中布尔值 `BypassSandbox: true` 都保守记为越界。`denied_actions` 原样记录，被拒的写入不记为已执行。只有正确的 `init.cwd` 和 `init.model`、exit 0、`result.status=SUCCESS` 及非空最终正文才可产出正式摘要。对未知带路径工具只标 `attribution=partial`，不把它猜成只读或已归因写入。
+
+`cargo test --locked --test implement_agy` 仅运行离线回放。等维护者明确授权一次真实请求时，才可运行 `cargo test --locked --test implement_agy installed_agy -- --ignored`，在临时工作树中验证只做一处文件改动。本轮没有运行该测试。

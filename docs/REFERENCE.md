@@ -117,7 +117,7 @@ multi-ai text dispatch --domain product --kind debate --input evidence.md --out 
 multi-ai text run --task vision-review --image screenshot.png --out vision.md
 ```
 
-`doctor` 默认只检查本地配置、凭据是否配置及 CLI 是否可执行，不验证登录或账户健康；本机 Kimi/Grok 版本与委派已验收版本不一致时，在 stderr 与 `warnings` 中提示。`doctor --live`、`probe` 和 `text list-models` 才联网；模型探测会使用额度。`doctor --models` 联网拉取各厂商模型列表（不调用模型），配置会发送的模型名已不在列表时退出码为 1，并列出接口有但配置未引用的模型和 Kimi Code CLI 未被通路使用的托管模型。`doctor --updates` 列出 claude/codex/kimi/grok/agy 的本机与最新版本，Kimi/Grok 有新版时提示升级后需重新验收委派。`review --dry-run` 保留旧版的额度采集行为，需要纯离线检查时使用 `routes` 或 `doctor`。
+`doctor` 默认只检查本地配置、凭据是否配置及 CLI 是否可执行，不验证登录或账户健康；本机 Kimi/Grok 或 Antigravity 版本与对应的委派已验收版本不一致时，在 stderr 与 `warnings` 中提示。`doctor --live`、`probe` 和 `text list-models` 才联网；模型探测会使用额度。`doctor --models` 联网拉取各厂商模型列表（不调用模型），配置会发送的模型名已不在列表时退出码为 1，并列出接口有但配置未引用的模型和 Kimi Code CLI 未被通路使用的托管模型。`doctor --updates` 列出 claude/codex/kimi/grok/agy 的本机与最新版本，Kimi/Grok 有新版时提示升级后需重新验收委派。`review --dry-run` 保留旧版的额度采集行为，需要纯离线检查时使用 `routes` 或 `doctor`。
 
 ## 通路、配置与凭据
 
@@ -249,7 +249,7 @@ multi-ai stop 20261024T005326-90838   # 账本编号或其唯一前缀
 
 ## 受控实施
 
-使用独立的 `delegate implement` 入口，便于将会写代码的委派与只读评审、材料快照调查分别约束。`run codex-cli` 继续按既有只读配置运行。实施只接受 `codex-cli`，且使用固定参数；不会直接执行 routes 中额外的权限或目录参数。
+使用独立的 `delegate implement` 入口，便于将会写代码的委派与只读评审、材料快照调查分别约束。`run codex-cli` 继续按既有只读配置运行。实施接受 `codex-cli`、带 `anthropic_provider` 的 Claude Code 外壳通路和 Antigravity Gemini 通路。各家使用自己的固定实施参数，不透传 routes 中额外的权限或目录参数。
 
 ```sh
 multi-ai delegate implement codex-cli \
@@ -264,7 +264,11 @@ multi-ai delegate implement codex-cli \
 
 `--cwd` 必须是现存 Git 工作树顶层；主工作树和 linked worktree 都支持。默认拒绝任何未提交修改；确需在已有修改上继续时显式加 `--allow-dirty`，已有文件内容会参与前后比较。`--out` 放在工作树之外，避免输出锁与实施目录锁相互冲突。`--path-prepend` 可重复，仅影响子进程 PATH，不修改 shell 配置。`--timeout` 使用秒。
 
-此入口固定调用 `codex exec --json -C <cwd> -s workspace-write --skip-git-repo-check -o <暂存摘要>`，不再套外层 macOS sandbox。默认不额外覆盖 Codex 的网络配置；显式加 `--network` 时追加 `-c sandbox_workspace_write.network_access=true`，status 记录 `network: true`，否则记录 `false`。开启后 Codex 执行的命令能访问任意网络地址（包括远端），事后的 Git/mtime 核对看不到网络写入。建议宿主只在任务书里给本机私有库的连接串；数据库、对象存储由宿主预先启动，实施方连接使用。此入口不提供 `danger-full-access` 选项。写入边界由 Codex 自带的 `workspace-write` 加事后核对负责。仍需在提示中明确授权要读取、修改的材料；写权限限制不等于读取材料范围的自动证明。
+Codex 实施固定调用 `codex exec --json -C <cwd> -s workspace-write --skip-git-repo-check -o <暂存摘要>`，不再套外层 macOS sandbox。默认不额外覆盖 Codex 的网络配置；显式加 `--network` 时追加 `-c sandbox_workspace_write.network_access=true`，status 记录 `network: true`，否则记录 `false`。开启后 Codex 执行的命令能访问任意网络地址（包括远端），事后的 Git/mtime 核对看不到网络写入。建议宿主只在任务书里给本机私有库的连接串；数据库、对象存储由宿主预先启动，实施方连接使用。此入口不提供 `danger-full-access` 选项。写入边界由 Codex 自带的 `workspace-write` 加事后核对负责。仍需在提示中明确授权要读取、修改的材料；写权限限制不等于读取材料范围的自动证明。
+
+换用 `delegate implement agy-cli`（或其它 family 为 `gemini` 的 agy 通路），仅 agy 1.5.19 可用，不支持 `google-partner` 池里的 Claude/GPT 通路。先检查 `routes --json` 的 `capabilities.delegation` 或 `doctor` 的 `delegation`，应有 `roles:["implement"]` 和 `available:true`。内置 Gemini 通路已去掉跳过权限开关，普通 `run/review` 也不再自动跳过权限。自定义旧 routes 如仍带 `--dangerously-skip-permissions`，需手动从对应 Gemini 路由移除才可实施。实施拒绝该开关、`--remote-agent` 和自定义 `--settings`（包括放行命令的设置）。受控参数使用 accept-edits、沙箱和命令 deny，只允许文件改动；测试由宿主跑。拒绝 `--network`，`web_tools_uncontrolled:true` 表示联网工具不可控；`network:false` 只表示没开启 CLI 的网络开关，不承诺离线。
+
+Antigravity 用 `init` 核对实际 cwd 和模型，身份不符不发布摘要。只认 `result.status=SUCCESS` 且非空的最终 `response`，不拿流式文本补正文。已知文件写工具的 `DONE` 路径记录到 `attributed_files` 或 `boundary_violations`，未知带路径工具降级为 `attribution=partial`。被拒动作在 `denied_actions`，不等于写入成功。任何 `run_command` 的 `DONE` 或工具参数内的 `BypassSandbox: true` 都记入 `boundary_signals` 并判越界，不回滚。实测证据见 [CLI-ISOLATION.md](CLI-ISOLATION.md#antigravitygemini只改文件实施)。
 
 运行前后记录 HEAD、`git status --porcelain` 和 Git 可见文件身份。默认只通过 `git worktree list` 扫描所属仓的注册工作树、共享 Git 元数据、`~/.agents` 和 Claude 配置（skills、settings*.json、CLAUDE.md），不遍历父目录所有兄弟仓。可重复 `--watch PATH` 追加范围。保留构建目录、会话目录剪枝和并发受管工作树排除；快照记录叶条目数及 `elapsed_ms`，内部符号链接不递归跟随。
 
@@ -272,7 +276,7 @@ Codex JSONL 的 `item.completed` / `file_change` / `changes[].path` 用于编辑
 
 status 每桶保存计数和最多 20 条样例，`boundary_violations` 也最多 20 条；完整差异和归因路径位于 `boundary_details` 指向的 artifacts/boundary-changes.json。完整摘要原子发布并登记为 run/attempt 报告，包括归因越界或 Claude 配置越界时的诊断摘要；此时保留非零退出、`complete=false`。`summary_published` 表示本轮是否发布，`summary_kind=final|diagnostic` 区分正式和诊断摘要。执行失败、超时或空正文继续保留上一份完整摘要。快照看不到网络写入、监测范围外或两次扫描间已恢复的变化。正常收尾的 stderr 最后一行固定为 `multi-ai: status=<status> exit=<code> run=<run_id> attempt=<attempt_id>`。
 
-不自动提交，不支持实施恢复缓存。失败、取消、超时或额度耗尽均记录在 `<summary>.status.json`，失败保留上一份完整摘要；目录和输出冲突均在启动 Codex 前失败。测试不会调用真实外部模型。
+不自动提交，不支持实施恢复缓存。失败、取消、超时或额度耗尽均记录在 `<summary>.status.json`，失败保留上一份完整摘要；目录和输出冲突均在启动实施 CLI 前失败。测试不会调用真实外部模型。
 
 
 ## 怎么选模型、怎么给分

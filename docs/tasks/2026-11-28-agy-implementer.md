@@ -53,3 +53,23 @@
 - 不放行 agy 的命令执行，也不套外层 `sandbox-exec`：后者要处理 agy 的登录、HOME 和到 Google 的网络，另起一项。
 - 不改 Kimi/Grok 的调查适配器。
 - 不安装覆盖本机二进制，不推送，不发版。
+
+## 已做
+
+- 将 Codex、Claude 外壳、Antigravity 的启动、写入边界、事件归因、版本与预检集中到实施适配器。共享工作树快照、输出锁、状态和摘要发布仍在 `implement.rs`。
+- 内置七条 Gemini 通路去掉绕过权限开关；保留 partner 通路的普通调用配置，不开放其实施。自定义旧设置不自动迁移。离线 `routes` 与 `doctor` 用同一份角色和版本规则解释不可用原因。
+- 增加假 agy fixture 回放及单独忽略的真实单文件冒烟测试。原测试和脱敏 fixtures 未改动。
+
+## 设计上要留意的地方
+
+- probe-1 中被拒的命令仍报 `DONE` 且没有执行输出，本契约仍保守判越界。被拒的写文件动作只记 `denied_actions`，不冒认为写入成功。
+- probe-4 记录了成功重试，但其结构化参数中没有 `BypassSandbox`。用真实流验证 DONE 判据，再注入布尔参数单独验证 bypass 判据，不从模型正文猜工具参数。
+- 锁定的是已验收 CLI 的原生约束，不是外层系统沙箱。联网工具不可控，有限快照无法证明没有其它写入；身份核对失败不会采用或发布摘要，也不能撤销已经发生的改动。
+- `attribution=partial` 表示不能完整归因，与是否收到完整最终正文分开记录。实施不支持恢复缓存。
+
+## 验证
+
+- `cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`sh tests/test-agent-skills.sh` 均通过。
+- `cargo test --locked` 已执行，但在旧 `api_native` 的本机回环监听处被沙箱以 `Operation not permitted` 拒绝。补跑 `cargo test --locked --no-fail-fast`，共 202 项通过、36 项受环境限制失败、5 项忽略。库单测 45 项、原 `implement` 集成测试 22 项和新增 agy 回放 9 项全部通过。补跑还确认 `delegation`、`lifecycle` 受同一回环限制，原 `ledger_hooks` 有一项受 `/bin/ps` 执行限制。未修改或跳过这些旧测试来令门禁变绿。
+- 为遵守工作树写入边界，隔离运行将 Cargo 缓存、临时目录和测试状态指向工作树内；Git 搜索上界让旧用例的临时目录不被误认作本仓工作树。串行重跑避免 CPU/IO 并发干扰旧超时用例。
+- `installed_agy` 仍为 `#[ignore]`，未执行。没有访问外网、调用真实模型、安装或改动暂存区。全量门禁待在允许本机回环监听和进程查询的环境重跑。

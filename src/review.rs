@@ -1179,6 +1179,27 @@ pub(crate) async fn execute_cli_env(
     attempt: &Attempt,
     config: Option<&Config>,
 ) -> Result<Value> {
+    execute_cli_with_result(
+        r,
+        args,
+        prompt,
+        attempt,
+        config,
+        None::<fn(&str) -> Option<Value>>,
+    )
+    .await
+}
+
+/// Structured adapters can decode the redacted stdout into a final vendor result.
+/// Ordinary routes retain their configured extraction and diagnostic behavior.
+pub(crate) async fn execute_cli_with_result(
+    r: &Route,
+    args: &Args,
+    prompt: &str,
+    attempt: &Attempt,
+    config: Option<&Config>,
+    decode: Option<impl FnOnce(&str) -> Option<Value>>,
+) -> Result<Value> {
     attempt.update(json!({"route":r.id,"inputBytes":prompt.len()}))?;
     let total = numeric(args, "timeout", r.default_timeout as f64)?;
     let secrets = secret_values(config, Some(r));
@@ -1343,9 +1364,13 @@ pub(crate) async fn execute_cli_env(
     log_snapshot(attempt, "stdout.raw", &out, &secrets, true)?;
     log_snapshot(attempt, "stderr.raw", &err, &secrets, true)?;
     cli_line_progress(r, attempt, &out, &mut consumed, true, &secrets)?;
-    let agy_result = (r.extract == "agy-json")
-        .then(|| serde_json::from_str::<Value>(&stdout).unwrap_or(Value::Null));
-    let diagnostics = match &agy_result {
+    let vendor_result = decode
+        .and_then(|decode| decode(&mask(&stdout, &secrets)))
+        .or_else(|| {
+            (r.extract == "agy-json")
+                .then(|| serde_json::from_str::<Value>(&stdout).unwrap_or(Value::Null))
+        });
+    let diagnostics = match &vendor_result {
         Some(row) if row.is_object() => {
             let message = row["error"]["message"]
                 .as_str()
@@ -1360,7 +1385,7 @@ pub(crate) async fn execute_cli_env(
     };
     let exit_code = status.code().unwrap_or(1);
     let classified_exit = if exit_code == 0
-        && agy_result
+        && vendor_result
             .as_ref()
             .is_some_and(|row| row["status"] != "SUCCESS")
     {
@@ -1379,7 +1404,7 @@ pub(crate) async fn execute_cli_env(
         )
     };
     let body = if kind == "ok" {
-        let body = match &agy_result {
+        let body = match &vendor_result {
             Some(row) => s(row, "response").trim().to_owned(),
             None => extract_output(r, &stdout, &outfile)?,
         };
@@ -1410,7 +1435,7 @@ pub(crate) async fn execute_cli_env(
     };
     let error = mask(&error, &secrets);
     let mut response = json!({"route":r.id,"inputBytes":prompt.len(),"outputBytes":body.len(),"status":kind,"content":body,"complete":kind=="ok","error":error,"seconds":(start.elapsed().as_secs_f64()*10.0).round()/10.0,"exitCode":status.code()});
-    if let Some(row) = agy_result {
+    if let Some(row) = vendor_result {
         let usage: serde_json::Map<String, Value> = [
             "input_tokens",
             "output_tokens",

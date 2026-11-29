@@ -110,7 +110,9 @@ Implementation update on 2026-10-18 (offline, no new model measurements): native
 
 ## 实施结果
 
-implement 默认类型不必重复传参。派活后先检查 attribution、boundary_warnings、summary_kind；快照警告只表示观测到外部变化，不能归因给 Codex。完整归因越界诊断报告仍可 feedback，执行失败/partial 不算完整报告。
+Gemini 写代码用显式授权的 `delegate implement agy-cli`（或其它 agy Gemini 路由），不要用 `run` 当成受控实施。只验收 agy 1.5.19，`routes --json` / `doctor` 显示可用性，Antigravity 上的 Claude/GPT 路由不参与实施。此适配器只改文件，不执行命令，验证由宿主跑；拒绝 --network，但服务端联网工具不可控。看到 `attribution=partial`、`denied_actions` 或 `boundary_signals`，先核对工具证据再采用改动，不把空正文或失败结果当成完成。没有新增模型质量测量。
+
+implement 默认类型不必重复传参。派活后先检查 attribution、boundary_warnings、summary_kind；快照警告只表示观测到外部变化，不能仅凭快照归因给实施方。完整归因越界诊断报告仍可 feedback，执行失败/partial 不算完整报告。
 
 用 --outcome merged|merged-after-rework|discarded、--rework-items N、--rework-rounds N、--defect-tags tag1,tag2 和 --evidence 录宿主结论，未知数留空，沿用 --screen-min/--rework-min（分钟）。建议标签 criterion-duplicated/id-collision/comment-format-churn/pagination-clears-data/sort-tiebreak/performance/browser-only。TSV 增加同名下划线列；更正按字段最后已知值，标签整体替换。
 

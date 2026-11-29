@@ -89,6 +89,10 @@ fn executable(config: &Config, route: &Route) -> Option<PathBuf> {
         .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 fn version(path: &Path) -> Result<String> {
+    Ok(without_channel(&read_version(path)?))
+}
+
+pub(crate) fn read_version(path: &Path) -> Result<String> {
     // Even a broken optional CLI must not hang offline doctor.
     let mut child = std::process::Command::new(path)
         .arg("--version")
@@ -113,9 +117,7 @@ fn version(path: &Path) -> Result<String> {
             if result.stdout.len() > 4096 {
                 bail!("CLI version output exceeded its limit");
             }
-            return Ok(without_channel(
-                String::from_utf8_lossy(&result.stdout).trim(),
-            ));
+            return Ok(String::from_utf8_lossy(&result.stdout).trim().to_owned());
         }
         // 3s was exceeded by a two-line shell fixture under the parallel test suite.
         if start.elapsed() > Duration::from_secs(10) {
@@ -273,7 +275,7 @@ async fn credential_session_lock(
 /// successful login or quota check. Credential values never enter metadata.
 pub fn capability(config: &Config, route: &Route) -> Value {
     let Some(vendor) = vendor(route) else {
-        return json!({"supported":false,"available":false,"reason":"restricted delegation is supported only for Kimi and Grok"});
+        return json!({"supported":false,"available":false,"reason":"no implementation adapter for this route; CLI investigate/extract/challenge require Kimi or Grok"});
     };
     let expected = if vendor == Vendor::Kimi {
         KIMI_VERSION

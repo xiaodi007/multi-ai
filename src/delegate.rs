@@ -206,6 +206,18 @@ struct Target {
     family: String,
 }
 pub fn capability(config: &Config, route: &Route) -> Value {
+    capability_with_versions(
+        config,
+        route,
+        &mut crate::implement::VersionCache::default(),
+    )
+}
+
+pub(crate) fn capability_with_versions(
+    config: &Config,
+    route: &Route,
+    versions: &mut crate::implement::VersionCache,
+) -> Value {
     if let Some(alias) = &route.api_alias {
         match config.alias_metadata(alias, &Args::default()) {
             Ok(meta) => {
@@ -219,6 +231,8 @@ pub fn capability(config: &Config, route: &Route) -> Value {
                 json!({"supported":true,"available":false,"roles":["extract","challenge"],"reason":"API profile cannot be resolved"})
             }
         }
+    } else if let Some(implementation) = crate::implement::capability(config, route, versions) {
+        implementation
     } else {
         let mut value = delegate_cli::capability(config, route);
         value["roles"] = if value["supported"] == true {
@@ -271,7 +285,9 @@ fn resolve_target(config: &Config, name: &str, role: &str) -> Result<Target> {
     }
     let route = route.context("unknown target: use an explicit route ID or API alias")?;
     if !["kimi-cli-default", "kimi-k3-cli", "grok-cli"].contains(&route.id.as_str()) {
-        bail!("delegate CLI supports only constrained Kimi/Grok adapters");
+        bail!(
+            "CLI investigate/extract/challenge require a constrained Kimi/Grok route; see routes for implementation roles"
+        );
     }
     let metadata = delegate_cli::capability(config, &route);
     Ok(Target {

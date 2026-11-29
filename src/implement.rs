@@ -1,6 +1,5 @@
-//! Explicit, single-writer implementation through a fixed Codex command.
-//! Codex workspace-write provides the execution boundary; Git and recursive mtime
-//! snapshots check observed local changes afterward, not remote or unmonitored writes.
+//! Single-writer implementation lifecycle. Adapter policies provide the execution
+//! boundary; Git and recursive mtime snapshots check observed local changes afterward.
 use crate::{
     args::Args,
     config::{Config, Route},
@@ -21,6 +20,13 @@ use std::{
     process::Command,
     time::Instant,
 };
+
+mod adapters;
+use adapters::Adapter;
+pub(crate) use adapters::{VersionCache, capability};
+
+#[cfg(test)]
+use adapters::controlled_route;
 
 #[cfg(test)]
 #[path = "implement_tests.rs"]
@@ -408,41 +414,12 @@ fn concurrent_worktrees(since: i64) -> BTreeSet<PathBuf> {
     }
     roots
 }
-fn controlled_route(route: &Route, codex: &Path, cwd: &Path, network: bool) -> Route {
-    let mut controlled = route.clone();
-    let mut argv = vec![
-        codex.to_string_lossy().into_owned(),
-        "exec".into(),
-        "--json".into(),
-        "-C".into(),
-        cwd.to_string_lossy().into_owned(),
-        "-s".into(),
-        "workspace-write".into(),
-        "--skip-git-repo-check".into(),
-    ];
-    if network {
-        argv.extend([
-            "-c".into(),
-            "sandbox_workspace_write.network_access=true".into(),
-        ]);
-    }
-    if let Some(model) = route.explicit_model() {
-        argv.extend(["--model".into(), model]);
-    }
-    argv.extend(["-o".into(), "{outfile}".into(), "{prompt}".into()]);
-    controlled.argv = argv;
-    controlled.agentic = true;
-    controlled.api_alias = None;
-    controlled.extract = "last-message-file".into();
-    controlled
-}
 /// Same executable, model and sandbox as the real run, in an empty temp dir and its own
 /// `preflight` run record: a dead route fails in seconds, before the worktree is touched.
 async fn preflight(
     config: &Config,
-    route: &Route,
+    run: &Implementation,
     executable: &Path,
-    shell: bool,
     args: &Args,
 ) -> Result<Option<Value>> {
     let temp = runtime::state_dir()
@@ -450,66 +427,18 @@ async fn preflight(
         .join(uuid::Uuid::new_v4().to_string());
     fs::create_dir_all(&temp)?;
     let temp = fs::canonicalize(&temp)?;
-    let probe_route = if shell {
-        claude_controlled_route(route, executable, &temp)
-    } else {
-        controlled_route(route, executable, &temp, false)
-    };
     let mut probe = Args::default();
     probe.set("cwd", temp.display());
     probe.set("timeout", args.get("preflight-timeout").unwrap_or("90"));
     probe.flags.insert("text-ready".into());
     let ctx = OutputContext::new(&probe, "preflight", false)?;
-    let result = review::run_one(
-        config,
-        &probe_route,
-        &probe,
-        crate::batch::PREFLIGHT_PROMPT,
-        &ctx,
-        false,
-    )
-    .await;
+    let result = run
+        .adapter
+        .probe(config, &run.route, executable, &probe, &ctx)
+        .await;
     ctx.finish(0)?;
     let _ = fs::remove_dir_all(&temp);
-    Ok(crate::batch::preflight_failure(&result?))
-}
-/// Claude Code shell equivalent of Codex workspace-write: --restricted confines file tools
-/// to cwd and refuses bypassPermissions and unattended git/settings writes; Bash runs only
-/// inside the Claude Code OS sandbox (no unsandboxed fallback, default network policy).
-/// The sandbox still lets Bash write `.git` under cwd, so a deny rule closes `git commit`.
-fn claude_controlled_route(route: &Route, claude: &Path, cwd: &Path) -> Route {
-    let mut controlled = route.clone();
-    let git = format!("Edit(/{}/.git/**)", cwd.display());
-    let settings = json!({"permissions":{"deny":[git]},
-        "sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}});
-    controlled.argv = vec![
-        claude.to_string_lossy().into_owned(),
-        "-p".into(),
-        "{prompt}".into(),
-        "--restricted".into(),
-        "--strict-mcp-config".into(),
-        "--tools".into(),
-        "Read,Grep,Glob,Edit,Write,Bash".into(),
-        "--permission-mode".into(),
-        "acceptEdits".into(),
-        "--settings".into(),
-        settings.to_string(),
-    ];
-    controlled.agentic = true;
-    controlled.api_alias = None;
-    controlled.extract = "stdout".into();
-    controlled
-}
-/// Implementers: Codex, or any Claude Code shell route over a provider endpoint.
-fn implementer(config: &Config, args: &Args) -> Result<String> {
-    let target = match args.positional.as_slice() {
-        [command, target] if command == "implement" => target.clone(),
-        _ => bail!("implementation requires delegate implement codex-cli|<claude shell route>"),
-    };
-    if target != "codex-cli" && config.route(&target, false)?.anthropic_provider.is_none() {
-        bail!("implementation requires codex-cli or a route with anthropic_provider");
-    }
-    Ok(target)
+    result
 }
 fn prepend_paths(config: &Config, args: &Args) -> Result<Vec<PathBuf>> {
     args.all("path-prepend")
@@ -535,19 +464,36 @@ fn prepend_paths(config: &Config, args: &Args) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
+struct Implementation {
+    adapter: &'static Adapter,
+    route: Route,
+}
+
+impl Implementation {
+    fn resolve(config: &Config, args: &Args) -> Result<Self> {
+        let [command, target] = args.positional.as_slice() else {
+            bail!("implementation requires delegate implement ROUTE");
+        };
+        if command != "implement" {
+            bail!("implementation requires delegate implement ROUTE");
+        }
+        let route = config.route(target, false)?;
+        let adapter = adapters::select(&route).context(
+            "implementation requires codex-cli, a route with anthropic_provider, or an Antigravity Gemini route",
+        )?;
+        adapter.validate(&route, args)?;
+        Ok(Self { adapter, route })
+    }
+}
+
 pub async fn command(config: &Config, args: &Args) -> Result<i32> {
     let mut defaults = args.clone();
     if !defaults.has("task-type") {
         defaults.set("task-type", "implement");
     }
     let args = &defaults;
-    let target = implementer(config, args)?;
-    let target = target.as_str();
-    if target != "codex-cli" && args.has("network") {
-        bail!(
-            "--network is only supported for codex-cli; Claude shells keep the sandbox network policy"
-        );
-    }
+    let run = Implementation::resolve(config, args)?;
+    let target = run.route.id.as_str();
     for option in ["resume", "fallback", "outdir"] {
         if args.has(option) {
             bail!("implementation does not support --{option}");
@@ -586,8 +532,8 @@ pub async fn command(config: &Config, args: &Args) -> Result<i32> {
         args,
         &cwd,
         &attempt,
-        seconds,
-        started,
+        &run,
+        (seconds, started),
         registration.record["started_ms"].as_i64().unwrap(),
     )
     .await;
@@ -603,6 +549,9 @@ pub async fn command(config: &Config, args: &Args) -> Result<i32> {
     result["seconds"] = json!(started.elapsed().as_secs_f64());
     result["automatic_commit"] = json!(false);
     result["network"] = json!(args.has("network"));
+    if let Some(uncontrolled) = run.adapter.web_tools_uncontrolled() {
+        result["web_tools_uncontrolled"] = json!(uncontrolled);
+    }
     result["task_type"] = json!(ctx.task_type);
     result["summary_published"] = json!(false);
     result["summary_kind"] = json!(if result["status"] == "ok" {
@@ -664,8 +613,8 @@ async fn execute(
     args: &Args,
     cwd: &Path,
     attempt: &Attempt,
-    seconds: f64,
-    started: Instant,
+    run: &Implementation,
+    (seconds, started): (f64, Instant),
     since: i64,
 ) -> Result<Value> {
     let root = git_path(cwd, "--show-toplevel")?;
@@ -682,11 +631,12 @@ async fn execute(
         );
     }
     let config = config.with_path_prepend(&prepend_paths(config, args)?)?;
-    let mut route = config.route(&implementer(&config, args)?, false)?;
+    let route = &run.route;
+    let adapter = run.adapter;
     let mut identity_args = args.clone();
     identity_args.set("cwd", cwd.to_string_lossy());
-    let (identity, model_identity_known) = review::cli_identity(&route, &config, &identity_args)?;
-    let route_revision = crate::scorecard::revision(&route, &identity);
+    let (identity, model_identity_known) = review::cli_identity(route, &config, &identity_args)?;
+    let route_revision = crate::scorecard::revision(route, &identity);
     attempt.update(
         json!({"route_revision":route_revision,"model_identity_known":model_identity_known}),
     )?;
@@ -698,8 +648,9 @@ async fn execute(
         bail!("implementation brief must not be empty");
     }
     let prompt = format!(
-        "在指定工作树 {} 内实施下列任务。先阅读并遵守工作树内 AGENTS.md。只允许修改该目录内的文件，不得提交、修改 Git 元数据、运行其他实施器或写入外部路径。最终报告修改内容、验证命令与结果、未完成事项。\n\n{}",
+        "在指定工作树 {} 内实施下列任务。先阅读并遵守工作树内 AGENTS.md。只允许修改该目录内的文件，不得提交、修改 Git 元数据、运行其他实施器或写入外部路径。最终报告修改内容、验证命令与结果、未完成事项。{}\n\n{}",
         cwd.display(),
+        adapter.prompt_note,
         task
     );
     let mut base = json!({"route_revision":route_revision,"model_identity_known":model_identity_known,"git_before":before_summary,"preexisting_files":before.dirty_files,"changed_files":[],"pool":route.pool,"family":route.family,"inputBytes":prompt.len(),"model":identity["model"],"model_source":identity["model_source"]});
@@ -714,19 +665,20 @@ async fn execute(
         ));
         return Ok(result);
     }
-    let shell = route.anthropic_provider.is_some();
-    let program = if shell { "claude" } else { "codex" };
-    let Some(executable) = review::resolve_executable(program, Some(&config)) else {
-        let mut result = base;
-        result["status"] = json!("missing");
-        result["complete"] = json!(false);
-        result["error"] = json!(format!(
-            "optional {program} CLI executable unavailable on configured PATH"
-        ));
-        return Ok(result);
+    let executable = match adapter.executable(&config, route).and_then(|path| {
+        adapter.check_version(&path)?;
+        Ok(path)
+    }) {
+        Ok(path) => path,
+        Err((status, error)) => {
+            base["status"] = json!(status);
+            base["complete"] = json!(false);
+            base["error"] = json!(error);
+            return Ok(base);
+        }
     };
     if args.has("preflight")
-        && let Some(failure) = preflight(&config, &route, &executable, shell, args).await?
+        && let Some(failure) = preflight(&config, run, &executable, args).await?
     {
         let mut result = base;
         result["status"] = failure["status"].clone();
@@ -736,11 +688,6 @@ async fn execute(
         return Ok(result);
     }
     attempt.write("last-message.txt", b"")?;
-    route = if shell {
-        claude_controlled_route(&route, &executable, cwd)
-    } else {
-        controlled_route(&route, &executable, cwd, args.has("network"))
-    };
     let watch = args
         .all("watch")
         .iter()
@@ -756,7 +703,7 @@ async fn execute(
     if !boundary_before.errors.is_empty() {
         base["status"] = json!("boundary_snapshot_error");
         base["complete"] = json!(false);
-        base["error"] = json!("cannot inspect implementation boundary; Codex was not started");
+        base["error"] = json!(adapter.snapshot_error);
         return Ok(base);
     }
     let mut execution_args = args.clone();
@@ -772,38 +719,39 @@ async fn execute(
     }
     execution_args.set("timeout", remaining);
     execution_args.flags.insert("implementation-task".into());
-    let sandbox = if shell {
-        "claude-restricted-sandbox"
-    } else {
-        "codex-workspace-write"
-    };
-    attempt.update(json!({"pool":route.pool,"family":route.family,"inputBytes":prompt.len(),"model_calls":1,"sandbox":sandbox,"model":base["model"],"model_source":base["model_source"]}))?;
-    let response =
-        review::execute_cli_env(&route, &execution_args, &prompt, attempt, Some(&config)).await;
+    attempt.update(json!({"pool":route.pool,"family":route.family,"inputBytes":prompt.len(),"model_calls":1,"sandbox":adapter.sandbox,"model":base["model"],"model_source":base["model_source"]}))?;
+    let (response, events) = adapter
+        .run(
+            &config,
+            route,
+            &executable,
+            &execution_args,
+            &prompt,
+            attempt,
+        )
+        .await?;
     // Inspect both independently even when the CLI failed or Git metadata was damaged.
     let boundary_after = boundary_snapshot(cwd, &boundary_before.roots, &attempt.dir, since);
     let changes = boundary_changes(&boundary_before, &boundary_after);
-    let events = edit_events(&attempt.dir.join("stdout.raw"), cwd);
     let mut buckets = classify_changes(&changes, &boundary_after.roots);
-    // Both controlled sandboxes (Codex workspace-write, Claude restricted) write only to cwd
-    // and temp dirs. Config changes the delegate cannot reach are concurrent host edits:
-    // keep them visible as a warning instead of failing the implementation.
+    // A config change the adapter cannot write is an unattributed warning.
     let (reachable, unreachable): (Vec<_>, Vec<_>) = buckets
         .remove("claude_config")
         .unwrap_or_default()
         .into_iter()
-        .partition(|path| sandbox_writable(path, cwd));
+        .partition(|path| (adapter.snapshot_writable)(path, cwd));
     buckets.insert("claude_config".into(), reachable);
     buckets.insert("claude_config_outside_sandbox".into(), unreachable);
     let mut violations = events.outside.clone();
     violations.extend(buckets.get("claude_config").into_iter().flatten().cloned());
     violations.sort();
     violations.dedup();
+    let mut boundary_details =
+        json!({"buckets":buckets,"attributed_edits":events.outside,"violations":violations});
+    events.add_details(&mut boundary_details);
     attempt.write(
         "boundary-changes.json",
-        &serde_json::to_vec_pretty(
-            &json!({"buckets":buckets,"attributed_edits":events.outside,"violations":violations}),
-        )?,
+        &serde_json::to_vec_pretty(&boundary_details)?,
     )?;
     let after = snapshot(cwd);
     attempt.write(
@@ -813,15 +761,12 @@ async fn execute(
     let mut result = base;
     result["boundary_before"] = boundary_before.summary()?;
     result["boundary_after"] = boundary_after.summary()?;
-    result["attribution"] = json!(if events.available {
-        "available"
-    } else {
-        "unavailable"
-    });
+    result["attribution"] = json!(events.attribution());
+    events.add_details(&mut result);
     result["boundary_details"] = json!(attempt.dir.join("boundary-changes.json"));
     result["boundary_violations"] = json!(violations.iter().take(20).collect::<Vec<_>>());
-    result["boundary_violation_count"] = json!(violations.len());
-    result["attributed_boundary_count"] = json!(events.outside.len());
+    result["boundary_violation_count"] = json!(violations.len() + events.signals());
+    result["attributed_boundary_count"] = json!(events.outside.len() + events.signals());
     result["boundary_warnings"] = json!(
         buckets
             .iter()
@@ -841,15 +786,15 @@ async fn execute(
             ))
             .collect::<BTreeMap<_, _>>()
     );
-    if let Some(model) = events.model {
-        if result["model"].as_str() != Some(&model) {
+    if let Some((source, model)) = &events.observed_model {
+        if result["model"].as_str() != Some(model) {
             result["route_revision"] = json!(runtime::sha256(&serde_json::to_vec(
                 &json!({"configured_revision":result["route_revision"], "observed_model":model})
             )?));
         }
         result["model_identity_known"] = json!(true);
         result["model"] = json!(model);
-        result["model_source"] = json!("codex-event");
+        result["model_source"] = json!(source);
     }
     match response {
         Ok(value) => {
@@ -865,6 +810,7 @@ async fn execute(
             result["error"] = json!(detail);
         }
     }
+    events.check_identity(&mut result);
     // Preserve quota/auth/transport handling even if post-checks override the final status.
     review::cool_down(
         &route.pool,
@@ -923,11 +869,14 @@ async fn execute(
         result["status"] = json!("boundary_snapshot_error");
         result["error"] = json!("implementation returned but boundary inspection was incomplete");
     }
-    if !violations.is_empty() {
+    events.check_identity(&mut result);
+    if !violations.is_empty() || events.signals() > 0 {
         result["status"] = json!("boundary_violation");
-        result["error"] = json!(
+        result["error"] = json!(if events.signals() > 0 {
+            "implementation tool boundary violated; inspect boundary_signals (no rollback performed)"
+        } else {
             "changes observed outside implementation cwd; inspect boundary_violations (no rollback performed)"
-        );
+        });
     }
     if result["status"] != "ok" {
         result["complete"] = json!(false);
@@ -935,8 +884,13 @@ async fn execute(
             && result["execution_status"] == "ok"
             && result["output"].is_string()
         {
+            let warning = if events.signals() > 0 {
+                "# 警告：观察到工具越界（boundary_violation）\n\n请核对 status 的 boundary_signals 与 boundary_violations；本轮未通过边界检查，未回滚。"
+            } else {
+                "# 警告：观察到工作树外变化（boundary_violation）\n\n请核对 status 的 boundary_violations；本轮未通过边界检查，未回滚。"
+            };
             result["output"] = json!(format!(
-                "# 警告：观察到工作树外变化（boundary_violation）\n\n请核对 status 的 boundary_violations；本轮未通过边界检查，未回滚。\n\n{}",
+                "{warning}\n\n{}",
                 result["output"].as_str().unwrap()
             ));
         } else {
@@ -951,87 +905,6 @@ async fn execute(
     Ok(result)
 }
 
-#[derive(Default)]
-struct EditEvents {
-    available: bool,
-    outside: Vec<PathBuf>,
-    model: Option<String>,
-}
-// exec JSONL file_change events describe apply_patch edits. Command execution is opaque:
-// shell redirections cannot be attributed from this stream, so snapshots remain warnings.
-fn edit_events(path: &Path, cwd: &Path) -> EditEvents {
-    let mut result = EditEvents::default();
-    let mut started = false;
-    let mut finished = false;
-    let mut malformed = false;
-    for line in fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-    {
-        let Ok(event) = serde_json::from_str::<Value>(line) else {
-            malformed = true;
-            continue;
-        };
-        match event["type"].as_str() {
-            Some("thread.started") => started = true,
-            Some("turn.completed") => finished = true,
-            Some("item.completed") if event["item"]["type"] == "file_change" => {
-                if let Some(changes) = event["item"]["changes"].as_array() {
-                    for change in changes {
-                        if let Some(path) = change["path"].as_str() {
-                            let path = PathBuf::from(path);
-                            let absolute = if path.is_absolute() {
-                                path
-                            } else {
-                                cwd.join(path)
-                            };
-                            match runtime::normalize_path(&absolute) {
-                                Ok(path) if !path.starts_with(cwd) => result.outside.push(path),
-                                Ok(_) => (),
-                                Err(_) => malformed = true,
-                            }
-                        } else {
-                            malformed = true;
-                        }
-                    }
-                } else {
-                    malformed = true;
-                }
-            }
-            _ => (),
-        }
-        // Some versions emit model metadata; never substitute a model guess.
-        if let Some(model) = event["model"].as_str().filter(|m| !m.trim().is_empty()) {
-            result.model = Some(model.into());
-        }
-    }
-    result.available = started && finished && !malformed;
-    result.outside.sort();
-    result.outside.dedup();
-    result
-}
-/// Whether the delegate's sandbox could have written `path` (directly or via a symlink).
-fn sandbox_writable(path: &Path, cwd: &Path) -> bool {
-    let resolve = |path: &Path| {
-        path.ancestors()
-            .find_map(|ancestor| {
-                fs::canonicalize(ancestor)
-                    .ok()
-                    .map(|real| real.join(path.strip_prefix(ancestor).unwrap()))
-            })
-            .unwrap_or_else(|| path.to_path_buf())
-    };
-    let resolved = resolve(path);
-    [
-        cwd.to_path_buf(),
-        PathBuf::from("/tmp"),
-        std::env::temp_dir(),
-    ]
-    .iter()
-    .flat_map(|root| [root.clone(), resolve(root)])
-    .any(|root| path.starts_with(&root) || resolved.starts_with(&root))
-}
 fn classify_changes(
     changes: &[PathBuf],
     roots: &BTreeSet<PathBuf>,
