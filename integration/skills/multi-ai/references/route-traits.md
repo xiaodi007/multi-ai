@@ -1,4 +1,37 @@
-# Route traits from real batches
+# Model selection and route measurements
+
+## 2026-11-28 模型选用指南
+
+`routes --task-type X --json` 返回配置中的用途建议。按授权、能力、额度池和模型家族筛选，用当前身份的 `scorecard` 复核历史表现。下表的任务匹配是基于官方定位的起选建议。账户短请求只验证通路连通和模型选择。
+
+| Antigravity 通路 | 适合的任务 |
+|---|---|
+| `agy-cli`（Hydrogen Medium） | 日常代码和材料调查，沿调用链定位，汇总进展 |
+| `agy-gemini-4-hydrogen-low-cli` | 快速定位、简单分类、固定格式提取 |
+| `agy-gemini-4-hydrogen-high-cli` | 跨文件复核、有状态流程和多步骤调试 |
+| `agy-gemini-4-hydrogen-xhigh-cli` | 复杂依赖、难查的根因、复核业务不变量和找反例 |
+| `agy-gemini-3.8-flash-low-cli` | 历史同款快筛、简短提取 |
+| `agy-gemini-3.8-flash-medium-cli` | 历史同款日常读代码、摘要和定位 |
+| `agy-gemini-3.8-flash-high-cli` | 原默认模型，复跑历史对照或做需要较多推理的调试 |
+| `agy-claude-sonnet-4-6-cli` | 以另一家族复核多文件改动、测试覆盖或设计约束 |
+| `agy-claude-opus-4-6-thinking-cli` | 对复杂设计、长期状态和难判的改动查找反例 |
+| `agy-gpt-oss-120b-medium-cli` | 纯文本分类、结构化提取或补一份独立推理 |
+
+Google 将 Hydrogen 用作快速执行模型，并用思考档位调节深度。上表的 Flash 3.8、Claude 4.6 和 GPT-OSS 路线计划于 2026-11-30 从 Antigravity 下线。复跑前用 `doctor --models --only ROUTE` 核对。Google 账上有两个额度组，Gemini 路线共用 `google`，Claude/GPT 路线共用 `google-partner`，后者的模型家族仍分别是 Anthropic 和 OpenAI。[Google Antigravity](https://antigravity.google/docs/models) · [Anthropic 模型](https://www.anthropic.com/news/models) · [GPT-OSS 模型卡](https://deploymentsafety.openai.com/gpt-oss/architecture)
+
+| 其他 CLI 通路 | 适合的任务 |
+|---|---|
+| `codex-cli` | 本机配置 GPT-6.2 Sol，适合日常写代码、修复并跑测试。GPT-6.2 Astra 适合复杂工程和多阶段实施，GPT-6.1 Terra 侧重视觉与电脑操作，GPT-6 Luna 适合明确的小型高频任务。后面三项取决于当前 Codex 配置和账号。 |
+| `grok-cli` | 本机账号默认 Grok 4.7，适合仓库探索、多步分析和证据复核。列表中的 Grok 4.7 Build Fast 适合时效优先的同类工作，消耗额度较多。Grok 4.6 和 4.5 可用于复跑既有基线，4.6 支持更高的思考档。已有批量归类及表格提取成绩仅供对应模型身份参考。 |
+| `kimi-cli-default` | 本机 Kimi Code 默认 K3.1 Pro，适合长材料、连续多步调查和跨目录代码取证。若换到 K2.8 Preview，可用于常规调查或提取。 |
+| `kimi-k3-cli` | 固定 K3，适合大仓库调用链、跨模块理解和长材料。K3 256K 适合单文件或范围明确的小任务；K3.1 Pro Highspeed 适合时效重要的长任务；K2.7 Code Highspeed 适合快速处理边界清楚的代码任务。速度档使用前核对套餐和剩余额度。 |
+| `claude-deepseek-cli`、`claude-deepseek-ro-cli` | Claude Code 工具调用 DeepSeek V4 Pro，适合跟踪复杂后端逻辑、数据与接口契约，调查时可用只读通路。 |
+| `claude-kimi-ro-cli` | Claude Code 工具调用 Kimi，适合读大仓库、迁移前梳理和跨文件提取。 |
+| `claude-glm-ro-cli` | Claude Code 工具调用 GLM，适合中文材料与仓库代码对照、定点调查和 diff 复核。 |
+
+模型快照或厂商账号变化后，以 `routes --json` 当前解析的模型及实际权限为准。受控实施入口是 `delegate implement`。[OpenAI 模型选择](https://developers.openai.com/api/docs/guides/model-selection) · [Grok 4.7 与 Fast](https://docs.x.ai/developers/grok-4-7) · [Grok 推理档](https://docs.x.ai/developers/model-capabilities/text/reasoning) · [Kimi Code 模型](https://www.kimi.com/code/docs/en/kimi-code/models) · [DeepSeek 模型](https://api-docs.deepseek.com/quick_start/pricing/) · [GLM 5.3](https://z.ai/blog/glm-5.3)
+
+## 历史批量实测
 
 Measured on 2026-10-17/18 in one Keel session: about 60 calls over three rounds (summarising 102 commits, classifying 46 issues, replaying 12 blind walkthroughs, judging 12 results). This reflects one account's quotas at that time, not vendor guarantees. Remeasure whenever a plan, CLI version or default model changes.
 
@@ -20,7 +53,7 @@ Implementation update on 2026-10-18 (offline, no new model measurements): native
 
 ## 2026-10-24 本机累计记录复盘（stats/scorecard，约 800 次运行，未新调用模型）
 
-- **agy-cli**：未标任务类型的 64 次里精度 0.174，宿主核对样本仍少（scorecard 仍判样本不足）。复核/找问题不当主力，只在别的通路不可用时用，并带金丝雀。
+- **当时的 agy-cli（Gemini 3.8 Flash High）**：未标任务类型的 64 次里精度 0.174，宿主核对样本仍少（scorecard 仍判样本不足）。这批成绩对应当时的模型和 CLI。
 - **kimi-k3-cli**：69 次调用里 quota 17 次、因冷却跳过 162 次。只放第二意见席位，最多 2 并发；批量派活加 `--preflight`。
 - **grok-cli**：triage 117 次失败率 0.026，仍是批量主力；复核 15 次精度 0.72、金丝雀 11/13。
 - **codex-cli**：实施 148 次（gpt-6.1-sol，含按会话日志回填的旧记录）全部合入，约一半需宿主返工；复核时专查撞号、判据写两份、排序无兜底。

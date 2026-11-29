@@ -47,7 +47,7 @@ v0.2 的受限调查在每次委派内部启动同一 Rust 程序的 stdio MCP �
 ./install-skills.sh --upgrade
 ```
 
-升级只替换内容哈希和权限均匹配已发布 v0.1 或当前模板的文件，先备份再逐个发布，入口 `SKILL.md` 最后更新。被用户修改的文件和未知文件保留；输出 `MERGE_GUIDE=…` 指向需手工合并的位置。`references/delegation.md` 与 `references/route-traits.md` 随安装／升级进入 skill 目录。不会通过本地“已管理”标记把未知内容当成受管理文件。
+升级只替换权限与内容哈希均匹配已知发布版本或当前模板的文件，先备份再逐个发布，入口 `SKILL.md` 最后更新。用户修改和未知文件会保留，`MERGE_GUIDE=…` 指向手工合并的位置。`references/delegation.md` 与包含模型选用指南的 `references/route-traits.md` 随技能安装。
 
 ## 诊断与回退
 

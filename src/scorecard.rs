@@ -584,6 +584,10 @@ pub fn command(args: &Args) -> Result<i32> {
 
 // The same resolver/fingerprint as execution; no subprocess or model request.
 pub(crate) fn revision(route: &Route, resolved: &Value) -> String {
+    let mut route = route.clone();
+    // Selection guidance can change without invalidating earlier model results.
+    route.explicit_only = false;
+    route.guidance = None;
     let resolved = if route.api_alias.is_some() {
         json!({"provider":resolved["provider"],"model":resolved["model"],"url":resolved["url"],"model_source":resolved["model_source"]})
     } else {
@@ -623,7 +627,9 @@ fn recommendation(
             if review::blocked(&route.pool).is_some() || (!text_ready && !route.agentic) {
                 return false;
             }
-            if (!args.all("only").is_empty() && !args.all("only").contains(&route.id))
+            let only = args.all("only");
+            if (only.is_empty() && route.explicit_only)
+                || (!only.is_empty() && !only.contains(&route.id))
                 || args.all("exclude").contains(&route.id)
             {
                 return false;
@@ -683,6 +689,9 @@ fn recommendation(
             None
         };
         candidates.push(json!({"route":route.id,"pool":route.pool,"mean_rework_items":cell.and_then(|c|c["mean_rework_items"].as_f64()),"score":score,"failure_rate":cell.map(|c|c["failure_rate"].clone()),"failure_rates":cell.map(|c|c["failure_rates"].clone()),"reason":if score.is_some(){if task == "implement" {"合入率优先、返工条数次序"} else {"精度×召回"}}else{"样本不足或模型/CLI身份已变化"},"jobs":0,"sample_count":cell.and_then(|c|c["sample_count"].as_u64()).unwrap_or(0),"weight":0.0}));
+        let candidate = candidates.last_mut().unwrap();
+        candidate["task_fit"] = json!(route.fits_task(task));
+        candidate["guidance"] = json!(route.guidance);
     }
     if candidates.is_empty() {
         bail!("no eligible routes outside cooldown");
@@ -744,6 +753,11 @@ fn recommendation(
                     .as_u64()
                     .cmp(&candidates[*b]["sample_count"].as_u64())
             })
+            .then_with(|| {
+                candidates[*b]["task_fit"]
+                    .as_bool()
+                    .cmp(&candidates[*a]["task_fit"].as_bool())
+            })
             .then(a.cmp(b))
     });
     for i in order.into_iter().take(jobs - counts.iter().sum::<usize>()) {
@@ -767,7 +781,14 @@ fn recommendation(
                             - candidates[i]["sample_count"].as_u64().unwrap() as f64
                             - counts[i] as f64
                     };
-                    deficit(*a).total_cmp(&deficit(*b)).then_with(|| b.cmp(a))
+                    deficit(*a)
+                        .total_cmp(&deficit(*b))
+                        .then_with(|| {
+                            candidates[*a]["task_fit"]
+                                .as_bool()
+                                .cmp(&candidates[*b]["task_fit"].as_bool())
+                        })
+                        .then_with(|| b.cmp(a))
                 })
                 .unwrap();
             counts[index] += 1;
@@ -777,7 +798,7 @@ fn recommendation(
         row["jobs"] = json!(count);
     }
     Ok(
-        json!({"task_type":task,"jobs":jobs,"primary":best.map(|i|candidates[i]["route"].clone()),"routes":candidates,"exploration_fraction":if best.is_some() && !exploring.is_empty(){0.2}else if best.is_none(){1.0}else{0.0},"note":"仅是成绩单建议；5项以上按最大余数取整，小批次按历史样本补探索欠额。无足够实测时均匀探索，不下优劣结论。auto 仍须用户授权候选通路和材料；--only/--exclude 可收窄。"}),
+        json!({"task_type":task,"jobs":jobs,"primary":best.map(|i|candidates[i]["route"].clone()),"routes":candidates,"exploration_fraction":if best.is_some() && !exploring.is_empty(){0.2}else if best.is_none(){1.0}else{0.0},"note":"按成绩分配主力与探索份额；小批次按历史样本补探索欠额，同分配条件下参考任务适配。路线用途是起选建议。auto 仍须用户授权候选通路和材料；--only/--exclude 可收窄。"}),
     )
 }
 pub(crate) fn allocation(

@@ -1471,11 +1471,77 @@ fn joined(values: &Value) -> String {
         .join(", ")
 }
 
+async fn agy_cli_drift(config: &Config, routes: &[crate::config::Route], time: u64) -> Value {
+    let Some(route) = routes.first() else {
+        return Value::Null;
+    };
+    let Some(program) = crate::review::resolve_executable(&route.argv[0], Some(config)) else {
+        return json!({"checked":false,"error":"找不到 agy"});
+    };
+    let mut command = tokio::process::Command::new(program);
+    command
+        .arg("models")
+        .envs(config.environment())
+        .kill_on_drop(true);
+    let output = match tokio::time::timeout(Duration::from_secs(time), command.output()).await {
+        Ok(Ok(output)) if output.status.success() => output.stdout,
+        _ => return json!({"checked":false,"error":"agy models 查询失败或超时"}),
+    };
+    let stdout = String::from_utf8_lossy(&output);
+    let listed: BTreeSet<&str> = stdout
+        .lines()
+        .filter_map(|line| line.trim().split_once('\t'))
+        .map(|(id, _)| id)
+        .filter(|id| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+        })
+        .collect();
+    if listed.is_empty() {
+        return json!({"checked":false,"error":"agy models 没有返回可识别的模型 ID"});
+    }
+    let configured: BTreeSet<String> = routes
+        .iter()
+        .filter_map(|route| route.explicit_model())
+        .collect();
+    let used: BTreeSet<&str> = configured.iter().map(String::as_str).collect();
+    json!({
+        "checked": true,
+        "missing": used.difference(&listed).collect::<Vec<_>>(),
+        "unreferenced": listed.difference(&used).collect::<Vec<_>>(),
+    })
+}
+
 /// doctor --models: exit 1 when the configuration would send a retired model id.
 pub async fn models_check(config: &Config, args: &Args) -> Result<i32> {
-    let listed = fetch_models(config, args).await?;
-    let mut report = model_drift(config, &listed);
-    report["kimiCli"] = kimi_cli_drift(config).unwrap_or(Value::Null);
+    let only = args.all("only");
+    let agy = config
+        .routes
+        .iter()
+        .filter(|route| route.is_antigravity() && (only.is_empty() || only.contains(&route.id)))
+        .cloned()
+        .collect::<Vec<_>>();
+    let only_agy = !only.is_empty()
+        && only
+            .iter()
+            .all(|id| agy.iter().any(|route| &route.id == id));
+    let (report, agy_report) = tokio::join!(
+        async {
+            if only_agy {
+                Ok(json!({"providers": {}, "kimiCli": null}))
+            } else {
+                let listed = fetch_models(config, args).await?;
+                let mut report = model_drift(config, &listed);
+                report["kimiCli"] = kimi_cli_drift(config).unwrap_or(Value::Null);
+                Ok::<_, anyhow::Error>(report)
+            }
+        },
+        agy_cli_drift(config, &agy, args.number("timeout", 25)?),
+    );
+    let mut report = report?;
+    report["agyCli"] = agy_report;
     let retired = report["providers"]
         .as_object()
         .into_iter()
@@ -1483,10 +1549,14 @@ pub async fn models_check(config: &Config, args: &Args) -> Result<i32> {
         .any(|(_, row)| row["missing"].as_object().is_some_and(|m| !m.is_empty()))
         || report["kimiCli"]["missing"]
             .as_array()
+            .is_some_and(|m| !m.is_empty())
+        || report["agyCli"]["missing"]
+            .as_array()
             .is_some_and(|m| !m.is_empty());
+    let failed = retired || only_agy && report["agyCli"]["checked"] != true;
     if args.has("json") {
         println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(i32::from(retired));
+        return Ok(i32::from(failed));
     }
     println!("模型名巡检（missing=配置会发送但接口没有；unreferenced=接口有但配置没用）：");
     for (endpoint, row) in report["providers"].as_object().into_iter().flatten() {
@@ -1525,7 +1595,22 @@ pub async fn models_check(config: &Config, args: &Args) -> Result<i32> {
             );
         }
     }
-    Ok(i32::from(retired))
+    let agy = &report["agyCli"];
+    if agy["checked"] == true {
+        let missing = joined(&agy["missing"]);
+        if missing.is_empty() {
+            println!("✅ Antigravity 通路配置的模型都在当前账户列表里");
+        } else {
+            println!("❌ Antigravity 当前账户列表没有：{missing}");
+        }
+        let unreferenced = joined(&agy["unreferenced"]);
+        if !unreferenced.is_empty() {
+            println!("   Antigravity 未检查或未配置：{unreferenced}");
+        }
+    } else if let Some(error) = agy["error"].as_str() {
+        println!("⚠️  Antigravity 未能核对：{error}");
+    }
+    Ok(i32::from(failed))
 }
 
 fn short_error(text: &str) -> String {

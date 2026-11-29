@@ -120,7 +120,7 @@ fn command_options(command: &str, implement: bool) -> Option<&'static [&'static 
         "recommend" => &["task-type", "jobs", "only", "exclude", "cwd"],
         "usage" | "status" => &[],
         "reset" => &["all"],
-        "routes" => &[],
+        "routes" => &["task-type"],
         "doctor" => &["live", "models", "updates", "json", "only", "timeout"],
         "outcome" => &["run", "report", "into", "all", "apply"],
         "stop" => &["list"],
@@ -223,7 +223,7 @@ fn help_app() -> Command {
         ("dispatch", "review 的兼容同义入口"),
         ("verify", "复核 --findings FILE"),
         ("text", "llm-run 原生文本功能；--timeout-ms 单位毫秒"),
-        ("routes", "离线通路与模型来源；--json"),
+        ("routes", "离线通路与模型用途；--task-type X 可筛选；--json"),
         (
             "doctor",
             "离线配置与依赖检查；--live 才探测；--models 联网核对模型名；--updates 查厂商 CLI 新版",
@@ -577,7 +577,7 @@ async fn main_entry_inner(argv: Vec<String>) -> Result<i32> {
     match command.as_str() {
         "recommend" => crate::scorecard::recommend_command(&config, &args),
         "routes" => {
-            let mut value = config.public_routes()?;
+            let mut value = config.public_routes(args.get("task-type"))?;
             for entry in value.as_array_mut().context("routes not array")? {
                 let route = config.route(entry["id"].as_str().unwrap(), false)?;
                 entry["capabilities"]["delegation"] = crate::delegate::capability(&config, &route);
@@ -586,17 +586,23 @@ async fn main_entry_inner(argv: Vec<String>) -> Result<i32> {
                 runtime::stdout_line(format_args!("{}", serde_json::to_string_pretty(&value)?))?;
             } else {
                 runtime::stdout_line(format_args!(
-                    "{:<24} {:<17} {:<13} MODEL / SOURCE",
+                    "{:<24} {:<17} {:<13} MODEL / SOURCE / USE WHEN",
                     "ROUTE", "POOL", "FAMILY"
                 ))?;
                 for route in value.as_array().context("route list is not an array")? {
                     runtime::stdout_line(format_args!(
-                        "{:<24} {:<17} {:<13} {} / {}",
+                        "{:<24} {:<17} {:<13} {} / {}{}{}",
                         route["id"].as_str().unwrap_or("?"),
                         route["pool"].as_str().unwrap_or("?"),
                         route["family"].as_str().unwrap_or("?"),
                         route["model"].as_str().unwrap_or("unknown"),
-                        route["model_source"].as_str().unwrap_or("CLI default")
+                        route["model_source"].as_str().unwrap_or("CLI default"),
+                        route["guidance"]["use_when"]
+                            .as_str()
+                            .map_or_else(String::new, |guide| format!(" / {guide}")),
+                        route["guidance"]["sunset"]
+                            .as_str()
+                            .map_or_else(String::new, |date| format!(" [计划下线 {date}]"))
                     ))?;
                 }
             }

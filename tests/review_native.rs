@@ -5,6 +5,7 @@ use multi_ai::{
 use serde_json::{Value, json};
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
     time::{Duration, Instant},
@@ -157,7 +158,10 @@ fn selection_obeys_rank_pool_exclusion_and_only_order() {
     let temp = tempfile::tempdir().unwrap();
     let path = script(temp.path(), "ok.sh", "printf ok\n");
     let mut config = Config::load().unwrap();
+    let mut explicit = make_route("explicit", "selection-test-d", 1, &path, "stdout");
+    explicit["explicit_only"] = json!(true);
     config.routes = serde_json::from_value(json!([
+        explicit,
         make_route("third", "selection-test-c", 30, &path, "stdout"),
         make_route("first", "selection-test-a", 10, &path, "stdout"),
         make_route("same-wallet", "selection-test-a", 12, &path, "stdout"),
@@ -204,6 +208,141 @@ fn selection_obeys_rank_pool_exclusion_and_only_order() {
         )),
         ["third", "same-wallet"]
     );
+    assert_eq!(
+        ids(pick_seats(
+            &config,
+            1,
+            &["explicit".into()],
+            &[],
+            false,
+            false,
+            &json!({}),
+            false
+        )),
+        ["explicit"]
+    );
+}
+
+#[test]
+fn antigravity_routes_select_explicit_models_and_record_usage() {
+    const MODEL: &str = "gemini-4-hydrogen-high";
+    const ROUTE: &str = "agy-gemini-4-hydrogen-high-cli";
+    let built_in: Value = serde_json::from_str(include_str!("../config/routes.json")).unwrap();
+    let routes: Vec<_> = built_in
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|route| route["argv"][0] == "agy")
+        .collect();
+    assert_eq!(routes.len(), 10);
+    let f = Fixture::new(json!(routes));
+    let agy = script(
+        f.temp.path(),
+        "agy",
+        r#"#!/bin/sh
+if [ "$1" = models ]; then
+    printf '%s\t%s\n' gemini-4-hydrogen-high 'Gemini Hydrogen High'
+    exit 0
+fi
+if [ "$1" = -p ] && [ "$2" = /usage ]; then
+    printf '%s\n' '{"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.83}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-5h","window":"5h","remaining_fraction":0.52}]}]}}}'
+    exit 0
+fi
+while [ "$#" -gt 1 ]; do
+    case "$1" in
+        --model) model=$2; shift ;;
+        --output-format) format=$2; shift ;;
+    esac
+    shift
+done
+[ "$format" = json ] || exit 2
+case "$model" in
+    gemini-4-hydrogen-high)
+        printf '%s\n' '{"status":"SUCCESS","response":"OK","usage":{"input_tokens":17,"output_tokens":3,"thinking_tokens":2,"cache_read_tokens":4,"total_tokens":20,"unknown":"ignore"}}' ;;
+    *)
+        printf '%s\n' '{"status":"ERROR","response":"partial","error":{"message":"model not found"}}' ;;
+esac
+"#,
+    );
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |args: &[&str]| {
+        f.command()
+            .env("PATH", f.temp.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let list = run(&["routes", "--task-type", "review", "--json"]);
+    ok(&list);
+    let list: Value = serde_json::from_slice(&list.stdout).unwrap();
+    let row = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|route| route["id"] == ROUTE)
+        .unwrap();
+    assert_eq!(row["model"], MODEL);
+    assert_eq!(
+        row["guidance"]["task_types"],
+        json!(["investigate", "review", "walkthrough"])
+    );
+    assert_eq!(row["explicit_only"], true);
+    assert!(
+        !list
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["model"] == "gemini-4-hydrogen-low")
+    );
+
+    let listed = run(&["doctor", "--models", "--only", ROUTE, "--json"]);
+    ok(&listed);
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed["agyCli"]["checked"], true);
+    assert_eq!(listed["agyCli"]["missing"], json!([]));
+    let retired = run(&[
+        "doctor",
+        "--models",
+        "--only",
+        "agy-gemini-3.8-flash-high-cli",
+        "--json",
+    ]);
+    failure(&retired);
+    let retired: Value = serde_json::from_slice(&retired.stdout).unwrap();
+    assert_eq!(
+        retired["agyCli"]["missing"],
+        json!(["gemini-3.8-flash-high"])
+    );
+
+    let quota = run(&["usage", "--json"]);
+    ok(&quota);
+    let quota: Value = serde_json::from_slice(&quota.stdout).unwrap();
+    let windows = |pool: &str| {
+        &quota["pools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["pool"] == pool)
+            .unwrap()["quota"]["windows"]
+    };
+    assert_eq!(windows("google")[0]["remaining"], 0.83);
+    assert_eq!(windows("google-partner")[0]["remaining"], 0.52);
+
+    let output = run(&["run", ROUTE, "--json", "Say OK"]);
+    ok(&output);
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["output"], "OK");
+    assert_eq!(
+        result["response"]["usage"],
+        json!({
+            "input_tokens": 17, "output_tokens": 3, "thinking_tokens": 2,
+            "cache_read_tokens": 4, "total_tokens": 20
+        })
+    );
+    let output = run(&["run", "agy-cli", "Say OK"]);
+    failure(&output);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("model not found"));
+    assert!(output.stdout.is_empty());
 }
 #[test]
 fn repeated_input_contents_are_passed_not_just_paths() {

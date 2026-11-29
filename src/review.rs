@@ -676,7 +676,12 @@ pub fn pick_seats_excluding_families(
             .cloned()
             .collect::<Vec<_>>()
     } else {
-        let mut r = config.routes.clone();
+        let mut r = config
+            .routes
+            .iter()
+            .filter(|r| !r.explicit_only)
+            .cloned()
+            .collect::<Vec<_>>();
         r.sort_by_key(|p| (quota_penalty(&p.pool, quotas), p.rank, p.id.clone()));
         r
     };
@@ -907,7 +912,7 @@ pub(crate) fn cli_identity(r: &Route, config: &Config, args: &Args) -> Result<(V
             candidates.push(home.join(".config/grok/config.toml"));
             Some(".grok")
         }
-        "agy" => {
+        _ if r.is_antigravity() => {
             candidates.push(home.join(".config/agy/config.json"));
             Some(".agy")
         }
@@ -1338,18 +1343,46 @@ pub(crate) async fn execute_cli_env(
     log_snapshot(attempt, "stdout.raw", &out, &secrets, true)?;
     log_snapshot(attempt, "stderr.raw", &err, &secrets, true)?;
     cli_line_progress(r, attempt, &out, &mut consumed, true, &secrets)?;
+    let agy_result = (r.extract == "agy-json")
+        .then(|| serde_json::from_str::<Value>(&stdout).unwrap_or(Value::Null));
+    let diagnostics = match &agy_result {
+        Some(row) if row.is_object() => {
+            let message = row["error"]["message"]
+                .as_str()
+                .or_else(|| row["error"].as_str())
+                .or_else(|| row["error_message"].as_str())
+                .or_else(|| row["status"].as_str())
+                .unwrap_or("");
+            format!("{stderr}\n{message}")
+        }
+        Some(_) => format!("{stderr}\nAntigravity 没有返回完整的 JSON 结果"),
+        None => diagnostic_text(&r.id, &stdout, &stderr),
+    };
+    let exit_code = status.code().unwrap_or(1);
+    let classified_exit = if exit_code == 0
+        && agy_result
+            .as_ref()
+            .is_some_and(|row| row["status"] != "SUCCESS")
+    {
+        1
+    } else {
+        exit_code
+    };
     let mut kind = if cause == Some("cancelled") {
         "cancelled".into()
     } else {
         classify(
-            &mask(&diagnostic_text(&r.id, &stdout, &stderr), &secrets),
-            status.code().unwrap_or(1),
+            &mask(&diagnostics, &secrets),
+            classified_exit,
             cause.is_some(),
             &mask(prompt, &secrets),
         )
     };
     let body = if kind == "ok" {
-        let body = extract_output(r, &stdout, &outfile)?;
+        let body = match &agy_result {
+            Some(row) => s(row, "response").trim().to_owned(),
+            None => extract_output(r, &stdout, &outfile)?,
+        };
         mask(&body, &secrets)
     } else {
         String::new()
@@ -1371,14 +1404,32 @@ pub(crate) async fn execute_cli_env(
             last.elapsed().as_secs_f64()
         )
     } else if kind != "ok" {
-        failure_reason(&diagnostic_text(&r.id, &stdout, &stderr), "", &kind, prompt)
+        failure_reason(&diagnostics, "", &kind, prompt)
     } else {
         String::new()
     };
     let error = mask(&error, &secrets);
-    Ok(
-        json!({"route":r.id,"inputBytes":prompt.len(),"outputBytes":body.len(),"status":kind,"content":body,"complete":kind=="ok","error":error,"seconds":(start.elapsed().as_secs_f64()*10.0).round()/10.0,"exitCode":status.code()}),
-    )
+    let mut response = json!({"route":r.id,"inputBytes":prompt.len(),"outputBytes":body.len(),"status":kind,"content":body,"complete":kind=="ok","error":error,"seconds":(start.elapsed().as_secs_f64()*10.0).round()/10.0,"exitCode":status.code()});
+    if let Some(row) = agy_result {
+        let usage: serde_json::Map<String, Value> = [
+            "input_tokens",
+            "output_tokens",
+            "thinking_tokens",
+            "cache_read_tokens",
+            "total_tokens",
+        ]
+        .into_iter()
+        .filter_map(|name| {
+            row["usage"][name]
+                .as_u64()
+                .map(|count| (name.to_owned(), json!(count)))
+        })
+        .collect();
+        if !usage.is_empty() {
+            response["usage"] = Value::Object(usage);
+        }
+    }
+    Ok(response)
 }
 fn has_tools(v: &Value) -> bool {
     v.get("tool_calls")
@@ -1470,6 +1521,8 @@ pub(crate) async fn run_one(
     };
     result["route_revision"] = json!(crate::scorecard::revision(r, &resolved));
     result["model_identity_known"] = json!(model_identity_known);
+    result["model"] = resolved["model"].clone();
+    result["model_source"] = resolved["model_source"].clone();
     let cwd = PathBuf::from(args.get("cwd").unwrap_or("."));
     let mut cache = cache_path(ctx, r);
     let cache_disabled_reason = if !model_identity_known && cache.is_some() {
@@ -2258,7 +2311,12 @@ async fn verify(config: &Config, args: &Args, legacy: bool) -> Result<i32> {
 async fn probe(config: &Config, args: &Args, legacy: bool) -> Result<i32> {
     let only = args.all("only");
     let targets = if only.is_empty() {
-        let mut r = config.routes.clone();
+        let mut r = config
+            .routes
+            .iter()
+            .filter(|r| !r.explicit_only)
+            .cloned()
+            .collect::<Vec<_>>();
         r.sort_by_key(|p| (p.rank, p.id.clone()));
         r
     } else {
@@ -2333,6 +2391,10 @@ fn empty_quota(error: &str, source: &str) -> Value {
     json!({"source":source,"fetched_at":iso(now()),"stale":false,"windows":[],"error":error})
 }
 async fn agy_quota() -> Value {
+    let failed = |message| {
+        let quota = empty_quota(message, "live");
+        json!({"google": quota, "google-partner": quota})
+    };
     let mut c = Command::new("agy");
     c.args([
         "-p",
@@ -2345,40 +2407,53 @@ async fn agy_quota() -> Value {
     .kill_on_drop(true);
     let out = match tokio::time::timeout(Duration::from_secs(25), c.output()).await {
         Ok(Ok(o)) => o,
-        _ => return empty_quota("无法读取Antigravity额度", "live"),
+        _ => return failed("无法读取Antigravity额度"),
     };
     if !out.status.success() {
-        return empty_quota("Antigravity额度命令失败", "live");
+        return failed("Antigravity额度命令失败");
     }
     let data: Value = match serde_json::from_slice(&out.stdout) {
         Ok(v) => v,
-        Err(_) => return empty_quota("agy输出不是JSON", "live"),
+        Err(_) => return failed("agy输出不是JSON"),
     };
-    let mut w = vec![];
+    let mut gemini = Vec::new();
+    let mut partners = Vec::new();
     for g in data["command"]["data"]["groups"]
         .as_array()
         .into_iter()
         .flatten()
     {
-        if !s(g, "name").contains("Gemini") {
-            continue;
-        }
+        let name = s(g, "name");
         for b in g["buckets"].as_array().into_iter().flatten() {
+            let id = s(b, "id");
             if let Some(n) = b["remaining_fraction"].as_f64() {
+                let windows = if id.starts_with("gemini-") || name.contains("Gemini") {
+                    &mut gemini
+                } else if id.starts_with("3p-") || name == "Claude and GPT models" {
+                    &mut partners
+                } else {
+                    continue;
+                };
                 let name = match s(b, "window") {
                     "weekly" | "7d" => "周",
                     "five_hour" | "5h" => "5h",
                     s => s,
                 };
-                w.push(json!({"name":name,"remaining":n,"reset":b["reset_time"]}));
+                windows.push(json!({"name":name,"remaining":n,"reset":b["reset_time"]}));
             }
         }
     }
-    if w.is_empty() {
-        empty_quota("没有Gemini额度窗口", "live")
-    } else {
-        json!({"source":"live","fetched_at":iso(now()),"stale":false,"windows":w})
-    }
+    let quota = |windows: Vec<Value>, error| {
+        if windows.is_empty() {
+            empty_quota(error, "live")
+        } else {
+            json!({"source":"live","fetched_at":iso(now()),"stale":false,"windows":windows})
+        }
+    };
+    json!({
+        "google": quota(gemini, "没有Gemini额度窗口"),
+        "google-partner": quota(partners, "没有Claude/GPT额度窗口"),
+    })
 }
 async fn kimi_quota() -> Value {
     let Some(cred) = read_json(&home().join(".kimi-code/credentials/kimi-code.json")) else {
@@ -2498,7 +2573,7 @@ fn codex_record() -> Value {
 async fn collect_quotas() -> Result<Value> {
     let (google, kimi) = tokio::join!(agy_quota(), kimi_quota());
     let codex = tokio::task::spawn_blocking(codex_record).await?;
-    let q = json!({"google":google,"kimi-code":kimi,"openai":codex,"xai":empty_quota("只有单次会话token统计，没有账户额度","none"),"zhipu":empty_quota("没有公开余额接口","none")});
+    let q = json!({"google":google["google"],"google-partner":google["google-partner"],"kimi-code":kimi,"openai":codex,"xai":empty_quota("只有单次会话token统计，没有账户额度","none"),"zhipu":empty_quota("没有公开余额接口","none")});
     runtime::atomic_json(&quota_file(), &json!({"fetched_at":iso(now()),"pools":q}))?;
     Ok(q)
 }

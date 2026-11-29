@@ -123,7 +123,9 @@ multi-ai text run --task vision-review --image screenshot.png --out vision.md
 
 | 新通路 | 旧 ai-review 名称 | 额度池 | 模型来源 |
 |---|---|---|---|
-| `agy-cli` | `agy` | `google` | 固定 `gemini-3.8-flash-high` |
+| `agy-cli` | `agy` | `google` | 固定 `gemini-4-hydrogen-medium` |
+| `agy-gemini-*-cli` | 同名去掉 `-cli` | `google` | 显式选择 Hydrogen Low/High/XHigh 或 Flash 3.8。原默认是 `agy-gemini-3.8-flash-high-cli` |
+| `agy-claude-*-cli`、`agy-gpt-oss-120b-medium-cli` | 同名去掉 `-cli` | `google-partner` | 由 Antigravity 调用，模型家族分别为 `anthropic`、`openai` |
 | `grok-cli` | `grok` | `xai` | CLI 默认，未知 |
 | `codex-cli` | `codex` | `openai` | 共用配置解析；取不到保持 unknown |
 | `glm-api` | `glm` | `zhipu` | profiles 别名 `glm` |
@@ -134,6 +136,14 @@ multi-ai text run --task vision-review --image screenshot.png --out vision.md
 | `kimi-k3-cli` | `kimi-k3` | `kimi-code` | 固定 `kimi-code/k3` |
 | `kimi-k3-api` | `kimi-k3-api` | `moonshot-api` | profiles 别名 `kimi-k3` |
 
+`multi-ai routes --task-type review --json` 可筛出有相应任务建议的通路。机器可读字段 `guidance` 包含任务类型、适用情况和已公告的下线日期。用途是基于官方定位的起选建议，实测结果使用 `scorecard` 和 `recommend` 核对。模型、额度池、权限和授权范围共同决定候选通路。
+
+Antigravity 的额外档位使用 `run ROUTE`、`verify --by ROUTE`、`review --only ROUTE` 或批次的显式 `route`。也可以用 `recommend --only ROUTE...` 比较获授权的具体档位。`explicit_only` 保留给这些主动选择，默认评审、备援、探测和支路探索继续使用默认通路。
+
+Google 公告 Flash 3.8、Claude 4.6 和 GPT-OSS 将于 2026-11-30 从 Antigravity 下线。可用 `multi-ai doctor --models --only ROUTE` 读取当前账号模型列表，一次可给出多个 Antigravity 通路。该命令只列模型，`doctor --live --only ROUTE` 会实际发起一次请求。 [Google Antigravity 模型](https://antigravity.google/docs/models)
+
+`multi-ai usage --json` 把 Antigravity 的两个 5 小时和周额度组分别列为 `google` 与 `google-partner`。单次调用 `multi-ai run ROUTE --json` 的 `response.usage` 返回 Antigravity 提供的输入、输出、推理、缓存读取和总 token 数。账户剩余比例来自 `/usage`。
+
 通路带 `anthropic_provider` 时，以 Claude Code 为外壳调用该厂商 profiles 的 `anthropicBaseUrl`：子进程环境清空后只注入该厂商 key（`ANTHROPIC_AUTH_TOKEN`）、地址与模型名，去掉宿主 `ANTHROPIC_*`／`CLAUDE*` 变量和其他厂商 key；`CLAUDE_CONFIG_DIR` 指向状态区的私有目录，跑完删除，用户 settings、hooks、插件与全局 CLAUDE.md 不加载。未配置 key 时不启动。权限由通路 argv 决定，示例只读通路用 `--restricted --strict-mcp-config --tools Read,Grep,Glob`。
 
 `delegate implement` 也接受带 `anthropic_provider` 的通路（如 `delegate implement claude-kimi-ro-cli --cwd 工作树 ...`）：通路配置的 argv 被替换为受控实施参数——`--restricted`（文件工具限于 cwd、拒绝 bypassPermissions）、`--tools Read,Grep,Glob,Edit,Write,Bash`、`acceptEdits`、Claude Code 沙箱（Bash 只在系统沙箱内、不允许出沙箱、默认不联网）以及禁止写 `<cwd>/.git/**`。前后快照、HEAD 变化检测与不自动提交沿用 Codex 实施的检查；`--network` 只支持 `codex-cli`。2026-10-24 用 DeepSeek 实测：cwd 内改文件与跑脚本可行，写 HOME、Write 工具越界、`git commit`、外网均被拒；沙箱放行临时目录（与 Codex workspace-write 相同），需要时用 `--watch` 让快照报告。
@@ -142,7 +152,7 @@ multi-ai text run --task vision-review --image screenshot.png --out vision.md
 
 配置默认内置于程序，用户文件位于 `~/.config/multi-ai`：
 
-- `routes.json` 管理 CLI 参数、额度池、家族、能力、排序和超时；API 通路引用别名。
+- `routes.json` 管理 CLI 参数、额度池、家族、能力、排序、超时和用途建议。API 通路引用别名。已有自定义 `routes.json` 的安装以该文件为准，可从源码的 `config/routes.json` 合入新增通路和用途字段。
 - `profiles.json` 管理 API provider、模型、环境覆盖、别名、任务、领域、圆桌及提示词。
 - `MULTI_AI_CONFIG_DIR` 可以指定配置目录；`MULTI_AI_STATE_DIR` 可以指定运行状态目录。
 

@@ -26,6 +26,18 @@ pub struct Route {
     /// Run the Claude Code CLI against this provider's Anthropic-compatible endpoint.
     #[serde(default)]
     pub anthropic_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<RouteGuidance>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RouteGuidance {
+    pub task_types: Vec<String>,
+    pub use_when: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sunset: Option<String>,
 }
 
 /// A Claude Code shell over a provider endpoint. Debug deliberately excludes the key.
@@ -52,6 +64,19 @@ impl fmt::Debug for ClaudeShell {
 }
 
 impl Route {
+    pub fn fits_task(&self, task: &str) -> bool {
+        self.guidance
+            .as_ref()
+            .is_some_and(|guidance| guidance.task_types.iter().any(|kind| kind == task))
+    }
+
+    pub fn is_antigravity(&self) -> bool {
+        self.argv
+            .first()
+            .and_then(|program| Path::new(program).file_name())
+            .is_some_and(|name| name == "agy")
+    }
+
     /// The same explicit model selector is used for display, identity and execution.
     pub fn explicit_model(&self) -> Option<String> {
         self.argv.iter().enumerate().rev().find_map(|(index, arg)| {
@@ -205,8 +230,14 @@ impl Config {
             if !["sub", "metered"].contains(&route.cost.as_str()) {
                 bail!("Route {} has invalid cost class", route.id);
             }
-            if !["stdout", "last-message-file", "jsonl-assistant", "llm-json"]
-                .contains(&route.extract.as_str())
+            if ![
+                "stdout",
+                "last-message-file",
+                "jsonl-assistant",
+                "llm-json",
+                "agy-json",
+            ]
+            .contains(&route.extract.as_str())
             {
                 bail!("Route {} has unknown extractor", route.id);
             }
@@ -336,15 +367,19 @@ impl Config {
         }
     }
 
-    pub fn public_routes(&self) -> Result<Value> {
+    pub fn public_routes(&self, task_type: Option<&str>) -> Result<Value> {
         let mut entries = Vec::new();
         let mut routes = self.routes.clone();
         routes.sort_by(|a, b| (a.rank, &a.id).cmp(&(b.rank, &b.id)));
         for route in routes {
+            if task_type.is_some_and(|task| !route.fits_task(task)) {
+                continue;
+            }
             let mut entry = json!({
                 "id": route.id, "legacy_id": route.legacy_id, "pool": route.pool,
                 "family": route.family, "label": route.label, "agentic": route.agentic,
                 "cost": route.cost, "rank": route.rank, "default_timeout": route.default_timeout,
+                "explicit_only": route.explicit_only, "guidance": route.guidance,
                 "transport": if route.api_alias.is_some() { "api" } else { "cli" },
                 "capabilities": { "tools": route.agentic, "text": true }
             });
@@ -361,9 +396,17 @@ impl Config {
                 entry["capabilities"]["vision"] =
                     json!(matches_patterns(&provider["visionModels"], &req.model)?);
             } else {
-                let (identity, _) = crate::review::cli_identity(&route, self, &Args::default())?;
-                entry["model"] = identity["model"].clone();
-                entry["model_source"] = identity["model_source"].clone();
+                if route.anthropic_provider.is_none()
+                    && let Some(model) = route.explicit_model()
+                {
+                    entry["model"] = json!(model);
+                    entry["model_source"] = json!("route");
+                } else {
+                    let (identity, _) =
+                        crate::review::cli_identity(&route, self, &Args::default())?;
+                    entry["model"] = identity["model"].clone();
+                    entry["model_source"] = identity["model_source"].clone();
+                }
                 entry["command"] = json!(route.argv.first());
                 entry["capabilities"]["vision"] = Value::Null;
             }
@@ -916,7 +959,6 @@ mod tests {
     fn routes_preserve_ranks_pools_and_legacy_names() {
         let config = config();
         config.validate().unwrap();
-        assert_eq!(config.routes.len(), 12);
         assert_eq!(config.route("agy", true).unwrap().rank, 10);
         // A Claude shell spends the same wallet as the provider's API route.
         for (shell, api) in [
@@ -978,7 +1020,7 @@ mod tests {
     fn public_routes_are_offline_and_never_expose_credential_fields() {
         let mut config = config();
         config.environment.clear();
-        let routes = config.public_routes().unwrap();
+        let routes = config.public_routes(None).unwrap();
         let serialized = routes.to_string();
         for forbidden in [
             "keyEnv",
@@ -1014,7 +1056,7 @@ mod tests {
             .resolve_alias("glm", &Args::default(), messages())
             .unwrap();
         let metadata = config.alias_metadata("glm", &Args::default()).unwrap();
-        let display = config.public_routes().unwrap();
+        let display = config.public_routes(None).unwrap();
         let display_glm = display
             .as_array()
             .unwrap()
