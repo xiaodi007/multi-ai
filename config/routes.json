@@ -83,7 +83,8 @@
         "triage",
         "extract",
         "investigate",
-        "walkthrough"
+        "walkthrough",
+        "implement"
       ],
       "use_when": "Antigravity 常规首选。适合沿调用链定位问题、整理证据、核对常规变更。"
     }
@@ -141,7 +142,8 @@
       "task_types": [
         "investigate",
         "review",
-        "walkthrough"
+        "walkthrough",
+        "implement"
       ],
       "use_when": "适合跨文件调试、有状态流程和多步骤变更复核；常规档遇到难题时升级。"
     },
@@ -171,7 +173,8 @@
       "task_types": [
         "challenge",
         "review",
-        "investigate"
+        "investigate",
+        "implement"
       ],
       "use_when": "同系列最高推理档，适合多层依赖、难复现问题、复杂不变量和需要主动找反例的复核。"
     },

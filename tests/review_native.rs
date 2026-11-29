@@ -284,7 +284,7 @@ esac
     assert_eq!(row["model"], MODEL);
     assert_eq!(
         row["guidance"]["task_types"],
-        json!(["investigate", "review", "walkthrough"])
+        json!(["investigate", "review", "walkthrough", "implement"])
     );
     assert_eq!(row["explicit_only"], true);
     assert!(
