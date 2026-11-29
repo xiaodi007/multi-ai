@@ -282,7 +282,14 @@ fn agy_rejects_bypass_parameter_even_without_done() {
 
 #[test]
 fn agy_detects_attributed_outside_writes_and_keeps_unknown_tools_partial() {
-    for tool in ["write_file", "future_editor", "view_file"] {
+    // edit_file and read_file are the names agy 1.5.19 used in a real implement run.
+    for tool in [
+        "write_file",
+        "edit_file",
+        "future_editor",
+        "view_file",
+        "read_file",
+    ] {
         let f = Fixture::new();
         let mut stream = write_only_probe("returned final body");
         let index = stream
@@ -298,7 +305,7 @@ fn agy_detects_attributed_outside_writes_and_keeps_unknown_tools_partial() {
         f.write("stream", &encode(stream));
         let ok = f.run(ROUTE, &["--allow-dirty"]).status.success();
         let status = f.status();
-        if tool == "write_file" {
+        if matches!(tool, "write_file" | "edit_file") {
             assert!(!ok);
             assert_eq!(status["status"], "boundary_violation");
             assert_eq!(

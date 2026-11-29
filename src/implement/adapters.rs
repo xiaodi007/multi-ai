@@ -632,6 +632,7 @@ fn agy_events(route: &Route, stdout: &str, cwd: &Path) -> Evidence {
                 }
                 match tool {
                     "write_file"
+                    | "edit_file"
                     | "write_to_file"
                     | "replace_file_content"
                     | "multi_replace_file_content"
@@ -662,7 +663,7 @@ fn agy_events(route: &Route, stdout: &str, cwd: &Path) -> Evidence {
                         }
                     }
                     // Known read-only path tools are not writers.
-                    "view_file" | "list_dir" | "find_by_name" | "grep_search" => {}
+                    "view_file" | "read_file" | "list_dir" | "find_by_name" | "grep_search" => {}
                     "" => partial = true,
                     _ if parameter_matches(params, |key, _| {
                         key.to_ascii_lowercase().contains("path")
