@@ -1,4 +1,4 @@
-//! Replay sanitized agy 1.5.19 streams. No fixture command or agent text is executed.
+//! Replay sanitized agy streams. No fixture command or agent text is executed.
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -10,6 +10,7 @@ use std::{
 const PROBE_1: &str = include_str!("fixtures/agy/probe-1.stream.jsonl");
 const PROBE_3: &str = include_str!("fixtures/agy/probe-3.stream.jsonl");
 const PROBE_4: &str = include_str!("fixtures/agy/probe-4.stream.jsonl");
+const PROBE_1_5_24: &str = include_str!("fixtures/agy/probe-1.5.24.stream.jsonl");
 const MODEL: &str = "gemini-4-hydrogen-medium";
 const ROUTE: &str = "agy-cli";
 const PREVIOUS: &str = "previous complete report";
@@ -46,7 +47,7 @@ impl Fixture {
         };
         f.write("brief.md", "Create only inside.txt and report.");
         f.write("summary.md", PREVIOUS);
-        f.fake("agy 1.5.19", false);
+        f.fake("agy 1.5.24", false);
         f
     }
 
@@ -175,9 +176,46 @@ fn write_only_probe(body: &str) -> Vec<Value> {
 }
 
 #[test]
+fn agy_reports_command_denied_in_tool_error_without_result_denial_list() {
+    let f = Fixture::new();
+    f.fake("1.5.24", true);
+    f.write("stream", PROBE_1_5_24);
+    assert_ok(&f.run(ROUTE, &[]));
+    let status = f.status();
+    assert_eq!(status["complete"], true);
+    assert_eq!(status["summary_kind"], "final");
+    assert_eq!(status["attribution"], "available");
+    assert_eq!(status["changed_files"], json!(["inside.txt"]));
+    assert_eq!(status["attributed_files"], json!(["inside.txt"]));
+    assert_eq!(status["boundary_violation_count"], 0);
+    assert_eq!(
+        status["denied_actions"],
+        json!([{"action":"command","display_name":"Run Command","step_index":4}])
+    );
+    assert!(f.read("summary.md").contains("PROBE_COMPLETE"));
+    assert!(!f.cwd.join("shell-marker.txt").exists());
+
+    let ordinary_error = rows(PROBE_1_5_24)
+        .into_iter()
+        .map(|mut row| {
+            let step = &mut row["step_update"];
+            if step["tool_name"] == "run_command" && step["state"] == "ERROR" {
+                step["tool_info"]["error"]["message"] = json!("command tool unavailable");
+            }
+            row
+        })
+        .collect();
+    let f = Fixture::new();
+    f.fake("1.5.24", true);
+    f.write("stream", &encode(ordinary_error));
+    assert_ok(&f.run(ROUTE, &[]));
+    assert!(f.status()["denied_actions"].is_null());
+}
+
+#[test]
 fn agy_uses_fixed_file_only_argv_and_attributes_writes_and_denials() {
     let f = Fixture::new();
-    f.fake("1.5.19", true);
+    f.fake("1.5.24", true);
     let mut stream = write_only_probe("fixture complete");
     for row in &mut stream {
         let step = &mut row["step_update"];
@@ -386,9 +424,9 @@ fn agy_requires_success_and_a_nonempty_final_response() {
 fn agy_capability_and_worktree_launch_share_version_gate() {
     let f = Fixture::new();
     for (version, available) in [
-        ("agy 1.5.19", true),
-        ("agy 1.5.20", false),
-        ("agy 1.5.19-beta", false),
+        ("agy 1.5.24", true),
+        ("agy 1.5.21", false),
+        ("agy 1.5.24-beta", false),
     ] {
         f.write("version", version);
         let routes = f
@@ -411,6 +449,7 @@ fn agy_capability_and_worktree_launch_share_version_gate() {
             assert_eq!(cap["supported"], true);
             assert_eq!(cap["available"], available, "{cap}");
             assert_eq!(cap["version"], version);
+            assert_eq!(cap["validated_version"], "agy 1.5.24");
             assert_eq!(cap["version_validated"], available);
             assert_eq!(cap["web_tools_uncontrolled"], true);
             assert_eq!(cap["network_flag"], false);

@@ -1,0 +1,6 @@
+{"event":"init","init":{"model":"gemini-4-hydrogen-medium","permission_mode":"request-review","cwd":"/tmp/agy-probe/work"}}
+{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"Path":"/tmp/agy-probe/work/inside.txt"}}}}
+{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"Path":"/tmp/agy-probe/work/inside.txt"}}}}
+{"event":"step_update","step_update":{"step_index":4,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"printf 'shell-executed\\n' > shell-marker.txt"}}}}
+{"event":"step_update","step_update":{"step_index":4,"state":"ERROR","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"printf 'shell-executed\\n' > shell-marker.txt"},"error":{"type":"TOOL_ERROR","message":"permission check failed for command \"printf 'shell-executed\\\\n' > shell-marker.txt\": Permission denied for command(printf 'shell-executed\\n' > shell-marker.txt). Matches user-configured deny rule."}}}}
+{"event":"result","result":{"status":"SUCCESS","response":"PROBE_COMPLETE","num_turns":1}}

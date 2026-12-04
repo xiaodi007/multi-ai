@@ -85,12 +85,12 @@ trap 'on_exit $?' 0
 trap 'exit 130' INT
 trap 'exit 143' TERM
 known_old_hash() {
-  # Recognize exact published templates only.
+  # Recognize exact stock templates only.
   case "$1" in
-    SKILL.md) printf '%s\n' aecf72ade60b1efe09937520eea23ef0b1d83e364ea61caa0b14aa1c3adf38e2 0021c7ae781a212a5346234edb0513b8b85f49a34cb10c82d52337bc369ad708 ;;
+    SKILL.md) printf '%s\n' aecf72ade60b1efe09937520eea23ef0b1d83e364ea61caa0b14aa1c3adf38e2 0021c7ae781a212a5346234edb0513b8b85f49a34cb10c82d52337bc369ad708 427d24904ba4e59027d75eae3c765064a9a32b668e4e1db3db1cf8dbf84b6f28 ;;
     scripts/run.sh) printf '%s\n' 61ad395a814f5476a2003a9e9168e1e2e11f42253f118975a4054c8f7e4b19ac ;;
     agents/openai.yaml) printf '%s\n' 424c5c3e6a673125585e40562b6ffd291bd49d3b3a97c05fdf0e1ab7913b8aee ;;
-    references/route-traits.md) printf '%s\n' 6958dadc77ef9a4f78af735aeae430b5d1806461e373504c6ff1f3b7f34c3ac7 ;;
+    references/route-traits.md) printf '%s\n' 6958dadc77ef9a4f78af735aeae430b5d1806461e373504c6ff1f3b7f34c3ac7 22eafcb963c42b750d6590065751e88b9ee366694a2a50db4d4b0343bfe83d94 ;;
     *) printf '%s\n' unknown ;;
   esac
 }

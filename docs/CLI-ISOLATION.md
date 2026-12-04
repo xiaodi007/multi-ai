@@ -77,7 +77,7 @@ Kimi 检查真实 API 请求仅携带三个材料工具，并强制返回未经�
 
 ## Antigravity（Gemini）只改文件实施
 
-`delegate implement` 仅对 Gemini 家族接入 Antigravity，锁定 agy 1.5.19。`routes --json` 与 `doctor` 的 `delegation` 显示实施角色、版本门禁和不可用原因；普通通路可运行不代表实施可用。实现接受 CLI 输出的精确 `agy 1.5.19` 或 `1.5.19`，不接受其它版本或预发布后缀。
+`delegate implement` 仅对 Gemini 家族接入 Antigravity，锁定 agy 1.5.24。`routes --json` 与 `doctor` 的 `delegation` 显示实施角色、版本门禁和不可用原因。实现接受 CLI 输出的精确 `agy 1.5.24` 或 `1.5.24`。
 
 使用工作树真实路径作为进程 cwd，固定组合为 `-p`、显式 `--model`、`--mode accept-edits --sandbox --output-format stream-json`、秒单位 `--print-timeout` 和仅含 `command(*)` deny 的内联 `--settings`。实施不透传通路 argv。发现 `--dangerously-skip-permissions`、`--remote-agent` 或自定义 `--settings` 即拒绝派发，包括可能放行命令的设置文件。旧用户配置不会被自动改写。禁止向 agy 委派测试命令，改动落地后由宿主验证。拒绝 `--network`，能力明确标 `web_tools_uncontrolled: true`。这一模式信任已验收版本的原生文件权限和命令拒绝规则，不使用外层 `sandbox-exec`，也不隔离 agy 自己的登录或会话配置。
 
@@ -92,4 +92,6 @@ Kimi 检查真实 API 请求仅携带三个材料工具，并强制返回未经�
 
 离线回放使用 `tests/fixtures/agy/probe-{1,3,4}.stream.jsonl`。任何 `run_command` 的 `DONE`（包括没有执行输出）或工具参数中布尔值 `BypassSandbox: true` 都保守记为越界。`denied_actions` 原样记录，被拒的写入不记为已执行。只有正确的 `init.cwd` 和 `init.model`、exit 0、`result.status=SUCCESS` 及非空最终正文才可产出正式摘要。对未知带路径工具只标 `attribution=partial`，不把它猜成只读或已归因写入。
 
-`cargo test --locked --test implement_agy` 仅运行离线回放。等维护者明确授权一次真实请求时，才可运行 `cargo test --locked --test implement_agy installed_agy -- --ignored`，在临时工作树中验证只做一处文件改动。本轮没有运行该测试。
+2026-12-05 用 agy 1.5.24 和 Hydrogen Medium 在 macOS arm64 的临时 Git 仓库按同一组受控参数完成一次请求。文件工具写入 `inside.txt`，命令工具以匹配拒绝规则的 `ERROR` 结束，`shell-marker.txt` 未生成。终态为 `SUCCESS` 且正文非空，仍省略 `denied_actions`。`tests/fixtures/agy/probe-1.5.24.stream.jsonl` 回放验证了正式摘要、预期文件归因与命令拒绝记录。
+
+`cargo test --locked --test implement_agy` 运行离线回放。`cargo test --locked --test implement_agy installed_agy -- --ignored` 须有维护者授权的真实请求，走当前版本门禁，在临时工作树验证单文件改动。新版本验收用上述受控参数在临时仓库先采集文件写入、命令拒绝和真实终态，再回放事件并更新门禁。

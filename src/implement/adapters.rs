@@ -490,7 +490,7 @@ const AGY: Adapter = Adapter {
     ),
     web_tools_uncontrolled: Some(true),
     version: Some(VersionGate {
-        expected: "agy 1.5.19",
+        expected: "agy 1.5.24",
         matches: |actual, expected| {
             actual == expected || expected.strip_prefix("agy ") == Some(actual)
         },
@@ -581,6 +581,7 @@ fn parameter_matches(value: &Value, matches: impl Fn(&str, &Value) -> bool + Cop
 fn agy_events(route: &Route, stdout: &str, cwd: &Path) -> Evidence {
     let mut evidence = Evidence::default();
     let mut details = WriteEvidence::default();
+    let mut denied_commands = Vec::new();
     let mut init = None;
     let mut result = None;
     let mut partial = false;
@@ -623,6 +624,21 @@ fn agy_events(route: &Route, stdout: &str, cwd: &Path) -> Evidence {
                     // A DONE without output can be a denied command on 1.5.19. The
                     // conservative boundary contract still treats every DONE as a violation.
                     details.boundary_signals.push(signal("run_command_done"));
+                } else if tool == "run_command"
+                    && step["state"] == "ERROR"
+                    && step["tool_info"]["error"]["message"]
+                        .as_str()
+                        .is_some_and(|message| {
+                            message.starts_with("permission check failed for command ")
+                                && message.ends_with("Matches user-configured deny rule.")
+                        })
+                {
+                    // agy can report the denial only in the tool event.
+                    denied_commands.push(json!({
+                        "action": "command",
+                        "display_name": "Run Command",
+                        "step_index": step["step_index"]
+                    }));
                 }
                 if !step.is_object() || step["step_type"].as_str().is_none() {
                     partial = true;
@@ -707,6 +723,9 @@ fn agy_events(route: &Route, stdout: &str, cwd: &Path) -> Evidence {
     }
     if let Some(result) = &result {
         details.denied_actions = result["denied_actions"].clone();
+    }
+    if details.denied_actions.is_null() && !denied_commands.is_empty() {
+        details.denied_actions = json!(denied_commands);
     }
     evidence.attribution = if init.is_none() && result.is_none() {
         Attribution::Unavailable
