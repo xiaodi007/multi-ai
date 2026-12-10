@@ -1376,3 +1376,354 @@ fn pool_now() -> f64 {
         .unwrap()
         .as_secs_f64()
 }
+
+#[test]
+fn review_only_needs_explicit_permission_for_an_unlisted_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let bad = script(temp.path(), "bad", "echo quota exhausted >&2; exit 1");
+    let backup = script(
+        temp.path(),
+        "good",
+        "echo invoked > backup; printf 'fictional answer'",
+    );
+    let f = Fixture::new(json!([
+        make_route("bad", "bad-pool", 1, &bad, "stdout"),
+        make_route("good", "good-pool", 2, &backup, "stdout")
+    ]));
+    let args = [
+        "review",
+        "fictional",
+        "--only",
+        "bad",
+        "--no-quota",
+        "--outdir",
+        "out",
+    ];
+    failure(&f.run(&args));
+    assert!(!f.cwd.join("backup").exists());
+    ok(&f.run(&["reset", "bad-pool"]));
+    let mut permitted = args.to_vec();
+    permitted.extend(["--fallback", "good"]);
+    ok(&f.run(&permitted));
+    assert!(f.cwd.join("backup").is_file());
+}
+
+#[test]
+fn review_handoff_preserves_generations_and_compares_actual_sent_evidence() {
+    let temp = tempfile::tempdir().unwrap();
+    let response = script(
+        temp.path(),
+        "fake",
+        r#"case "$1" in
+  *partial-failure*) printf 'fixture failed' >&2; exit 1 ;;
+  *changed-case*) printf 'changed while the reviewer ran' > src/other.rs; printf '## CONFIRMED src/a.rs:2 paraphrased defect\n\n## CONFIRMED src/new.rs:9 new finding\n' ;;
+  *) printf '## CONFIRMED src/a.rs:2 repeated finding\n\n## CONFIRMED src/old.rs:4 baseline finding\n' ;;
+esac"#,
+    );
+    let f = Fixture::new(json!([make_route(
+        "fixture", "wallet", 1, &response, "stdout"
+    )]));
+    let git = Command::new("/usr/bin/git")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .args(["init", "--quiet", "--template="])
+        .current_dir(&f.cwd)
+        .output()
+        .unwrap();
+    ok(&git);
+    fs::create_dir(f.cwd.join("src")).unwrap();
+    fs::write(f.cwd.join("src/a.rs"), "context\nshared line\n").unwrap();
+    for (file, contents) in [
+        ("z.rules", "final static rule"),
+        ("a.rules", "first static rule"),
+    ] {
+        fs::write(f.cwd.join(file), contents).unwrap();
+    }
+    let options = [
+        "--only",
+        "fixture",
+        "--no-quota",
+        "--cwd",
+        ".",
+        "--outdir",
+        "out",
+        "--format",
+        "brief",
+        "--background",
+        "z.rules",
+        "--background",
+        "a.rules",
+    ];
+    let run = |task: &str, extra: &[&str]| {
+        f.command()
+            .args(["review", task])
+            .args(options)
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let one = run("baseline-case", &[]);
+    ok(&one);
+    assert!(one.stdout.len() <= 4096);
+    let base = value(&f.cwd.join("out/handoff.json"));
+    let base_file = f.cwd.join("out").join(base["findings"].as_str().unwrap());
+    let base_findings = value(&base_file);
+    let base_raw = fs::read(&base_file).unwrap();
+    let previous_report = f
+        .cwd
+        .join("out")
+        .join(base["seats"][0]["report"].as_str().unwrap());
+    let previous_raw = fs::read(&previous_report).unwrap();
+    let run_id = base["run_id"].as_str().unwrap();
+    assert_eq!(base["evidence"]["workspace_matched_at_handoff"], true);
+    assert!(base_findings["rows"][0]["source_span_sha256"].is_string());
+    let prior = base_findings["rows"][0]["finding_id"].as_str().unwrap();
+
+    let two = run(
+        "changed-case",
+        &["--since-run", run_id, "--prior-fp", prior],
+    );
+    ok(&two);
+    let current = value(&f.cwd.join("out/handoff.json"));
+    let findings = value(
+        &f.cwd
+            .join("out")
+            .join(current["findings"].as_str().unwrap()),
+    );
+    assert_ne!(
+        base["evidence"]["prompt_sha256"],
+        current["evidence"]["prompt_sha256"]
+    );
+    assert_eq!(current["evidence"]["workspace_matched_at_handoff"], false);
+    assert_eq!(findings["delta"]["workspace_match_changed"], true);
+    assert_eq!(findings["rows"][0]["match_strength"], "exact_location");
+    assert_eq!(findings["rows"][0]["matched_baseline_id"], prior);
+    assert_eq!(
+        findings["rows"][0]["delta_status"],
+        "同位置有基线发现，待核对"
+    );
+    assert_eq!(
+        findings["delta"]["unreported"][0]["status"],
+        "本轮未重报（需区分已修与漏报）"
+    );
+    assert_eq!(fs::read(&base_file).unwrap(), base_raw);
+    assert_eq!(fs::read(&previous_report).unwrap(), previous_raw);
+    let plain = run("changed-case", &[]);
+    ok(&plain);
+    assert_eq!(
+        value(&f.cwd.join("out/handoff.json"))["evidence"]["prompt_sha256"],
+        current["evidence"]["prompt_sha256"]
+    );
+    let last_complete = fs::read(f.cwd.join("out/handoff.json")).unwrap();
+    let failed = run("partial-failure", &[]);
+    failure(&failed);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&failed.stdout).unwrap()["status"],
+        "failed"
+    );
+    assert_eq!(
+        fs::read(f.cwd.join("out/handoff.json")).unwrap(),
+        last_complete
+    );
+
+    let evidence = f
+        .cwd
+        .join("out")
+        .join(current["feedback_reports"].as_str().unwrap());
+    fs::write(f.cwd.join("filled.tsv"), "id\taccepted\tfalse_positive\tuncertain\tevidence\tscreen_min\nfixture\t1\t0\t0\tfictional evidence\t\n").unwrap();
+    ok(&f.run(&[
+        "feedback",
+        "--batch",
+        evidence.to_str().unwrap(),
+        "--from",
+        "filled.tsv",
+    ]));
+}
+
+#[test]
+fn empty_review_publishes_status_with_and_without_a_handoff() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = script(
+        temp.path(),
+        "fake",
+        "touch unexpectedly-called; printf 'fixture'",
+    );
+    let f = Fixture::new(json!([make_route(
+        "fixture", "wallet", 1, &script, "stdout"
+    )]));
+    for outdir in ["brief", "legacy"] {
+        let mut args = vec![
+            "review",
+            "fixture task",
+            "--no-quota",
+            "--only",
+            "fixture",
+            "--exclude-family",
+            "test",
+            "--outdir",
+            outdir,
+        ];
+        if outdir == "brief" {
+            args.extend([
+                "--format",
+                "brief",
+                "--progress-dir",
+                "separate-empty-progress",
+            ]);
+        }
+        let result = f.run(&args);
+        failure(&result);
+        let dir = f.cwd.join(outdir);
+        let status = value(&dir.join("dispatch.json"));
+        assert_eq!(status["status"], "incomplete");
+        assert_eq!(status["completedSeats"], 0);
+        if outdir == "brief" {
+            let brief: Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(brief["status"], "failed");
+            assert_eq!(brief["dispatch_status"], "incomplete");
+            assert_eq!(
+                value(Path::new(brief["handoff"].as_str().unwrap()))["run_id"],
+                status["run_id"]
+            );
+        }
+    }
+    assert!(!f.cwd.join("unexpectedly-called").exists());
+
+    failure(&f.run(&[
+        "review",
+        "fixture task",
+        "--no-quota",
+        "--outdir",
+        "unused",
+        "--prior-fp",
+        "fake-id",
+        "--format",
+        "brief",
+    ]));
+    assert!(!f.cwd.join("unexpectedly-called").exists());
+}
+
+#[test]
+fn background_aliases_are_deduplicated_and_doctor_brief_is_offline() {
+    let temp = tempfile::tempdir().unwrap();
+    let spy = script(
+        temp.path(),
+        "fake",
+        r#"printf '%s' "$1" > observed; printf 'fixture answer'"#,
+    );
+    let f = Fixture::new(json!([make_route("fixture", "wallet", 1, &spy, "stdout")]));
+    fs::write(f.cwd.join("base.md"), "Static instruction exactly once").unwrap();
+    fs::write(f.cwd.join("delta.md"), "Latest diff placeholder").unwrap();
+    let doctor = f.run(&["doctor", "--brief", "--only", "fixture"]);
+    ok(&doctor);
+    let brief: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(brief["offline"], true);
+    assert_eq!(brief["routes"][0]["id"], "fixture");
+    assert!(!f.cwd.join("observed").exists());
+    let invocation = f.run(&[
+        "run",
+        "fixture",
+        "Final task placeholder",
+        "--background",
+        "./base.md",
+        "--background",
+        "base.md",
+        "--input",
+        "delta.md",
+    ]);
+    ok(&invocation);
+    let prompt = fs::read_to_string(f.cwd.join("observed")).unwrap();
+    assert_eq!(prompt.matches("Static instruction exactly once").count(), 1);
+    assert!(prompt.find("Static instruction").unwrap() < prompt.find("Latest diff").unwrap());
+    assert!(prompt.find("Latest diff").unwrap() < prompt.find("Final task").unwrap());
+}
+
+#[test]
+fn partial_generation_can_import_feedback_from_its_completed_seat() {
+    let temp = tempfile::tempdir().unwrap();
+    let good = script(
+        temp.path(),
+        "good",
+        "printf '## CONFIRMED src/a.rs:5 genuine fixture'",
+    );
+    let bad = script(temp.path(), "bad", "echo 'fixture rejected' >&2; exit 1");
+    let f = Fixture::new(json!([
+        make_route("good", "pool-a", 1, &good, "stdout"),
+        make_route("bad", "pool-b", 2, &bad, "stdout")
+    ]));
+    let result = f.run(&[
+        "review",
+        "fixture prompt",
+        "--no-quota",
+        "--only",
+        "good",
+        "bad",
+        "--outdir",
+        "out",
+        "--format",
+        "brief",
+    ]);
+    failure(&result);
+    let brief: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(brief["status"], "partial");
+    assert_eq!(brief["failed_seats"][0]["route"], "bad");
+    assert!(!f.cwd.join("out/handoff.json").exists());
+    let envelope = value(Path::new(brief["handoff"].as_str().unwrap()));
+    let reports = f
+        .cwd
+        .join("out")
+        .join(envelope["feedback_reports"].as_str().unwrap());
+    fs::write(
+        f.cwd.join("filled.tsv"),
+        "id\taccepted\tfalse_positive\tuncertain\tevidence\ngood\t1\t0\t0\tChecked fixture\n",
+    )
+    .unwrap();
+    ok(&f.run(&[
+        "feedback",
+        "--batch",
+        reports.to_str().unwrap(),
+        "--from",
+        "filled.tsv",
+    ]));
+}
+
+#[test]
+fn failed_compatibility_projection_does_not_unpublish_the_generation() {
+    let temp = tempfile::tempdir().unwrap();
+    let fake = script(
+        temp.path(),
+        "fixture",
+        "mkdir out/fixture.md; printf '## CONFIRMED src/a.rs:3 Output projection fixture'",
+    );
+    let f = Fixture::new(json!([make_route("fixture", "pool", 1, &fake, "stdout")]));
+    let result = f.run(&[
+        "review",
+        "task",
+        "--no-quota",
+        "--only",
+        "fixture",
+        "--outdir",
+        "out",
+        "--progress-dir",
+        "separate-success-progress",
+        "--format",
+        "brief",
+    ]);
+    ok(&result);
+    let brief: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let pointer = value(&f.cwd.join("out/handoff.json"));
+    let status = value(&f.cwd.join("out/dispatch.json"));
+    assert_eq!(brief["status"], "complete");
+    assert_eq!(pointer["run_id"], brief["run_id"]);
+    assert!(f.cwd.join("separate-success-progress").is_dir());
+    assert_eq!(
+        status["compatibility_projection_errors"][0]["route"],
+        "fixture"
+    );
+    assert!(
+        f.cwd
+            .join("out")
+            .join(pointer["seats"][0]["report"].as_str().unwrap())
+            .is_file()
+    );
+}

@@ -58,6 +58,8 @@ fn command_options(command: &str, implement: bool) -> Option<&'static [&'static 
             "task-type",
             "canary-file",
             "strict-blind",
+            "stable-prefix",
+            "background",
         ],
         "review" | "dispatch" => &[
             "task-type",
@@ -74,6 +76,7 @@ fn command_options(command: &str, implement: bool) -> Option<&'static [&'static 
             "dry-run",
             "cwd",
             "outdir",
+            "progress-dir",
             "timeout",
             "input",
             "text-ready",
@@ -88,6 +91,13 @@ fn command_options(command: &str, implement: bool) -> Option<&'static [&'static 
             "allow-same-family",
             "strict-blind",
             "dissent-seat",
+            "fallback",
+            "format",
+            "with-consensus",
+            "since-run",
+            "prior-fp",
+            "stable-prefix",
+            "background",
         ],
         "verify" => &[
             "task-type",
@@ -121,7 +131,16 @@ fn command_options(command: &str, implement: bool) -> Option<&'static [&'static 
         "usage" | "status" => &[],
         "reset" => &["all"],
         "routes" => &["task-type"],
-        "doctor" => &["live", "models", "updates", "json", "only", "timeout"],
+        "doctor" => &[
+            "live",
+            "models",
+            "updates",
+            "json",
+            "only",
+            "timeout",
+            "brief",
+            "task-type",
+        ],
         "outcome" => &["run", "report", "into", "all", "apply"],
         "stop" => &["list"],
         "feedback" => &[
@@ -155,6 +174,10 @@ fn command_options(command: &str, implement: bool) -> Option<&'static [&'static 
             "watch",
             "allow-dirty",
             "network",
+            "trust-hooks",
+            "hook-timeout",
+            "verify-cmd",
+            "verify-timeout",
             "preflight",
             "preflight-timeout",
         ],
@@ -177,8 +200,18 @@ fn validate_review_args(command: &str, args: &Args) -> Result<()> {
     let Some(specific) = command_options(command, implement) else {
         return Ok(());
     };
-    if command == "delegate" && args.values.contains_key("network") {
-        return Err(UsageError("--network is a flag and does not accept a value".into()).into());
+    for flag in [
+        "network",
+        "trust-hooks",
+        "with-consensus",
+        "brief",
+        "stable-prefix",
+    ] {
+        if args.values.contains_key(flag) {
+            return Err(
+                UsageError(format!("--{flag} is a flag and does not accept a value")).into(),
+            );
+        }
     }
     for key in args.values.keys().chain(args.flags.iter()) {
         if !(common.contains(&key.as_str())
@@ -357,7 +390,11 @@ fn doctor(config: &Config, args: &Args) -> Result<i32> {
         config.route(name, false)?;
     }
     for route in &config.routes {
-        if !only.is_empty() && !only.contains(&route.id) {
+        if (!only.is_empty() && !only.contains(&route.id))
+            || args
+                .get("task-type")
+                .is_some_and(|task| !route.fits_task(task))
+        {
             continue;
         }
         let mut row =
@@ -385,6 +422,26 @@ fn doctor(config: &Config, args: &Args) -> Result<i32> {
             }
         }
         rows.push(row);
+    }
+    if args.has("brief") {
+        let ready: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                row["ready_to_attempt"] == true
+                    && (args.get("task-type") != Some("implement")
+                        || row["delegation"]["available"] == true)
+            })
+            .map(|row| {
+                json!({
+                    "id": row["route"], "pool": row["pool"], "family": row["family"],
+                    "kind": row["kind"], "delegate": row["delegation"]["roles"],
+                    "network_flag": row["delegation"]["network_flag"],
+                    "web_tools_uncontrolled": row["delegation"]["web_tools_uncontrolled"],
+                })
+            })
+            .collect();
+        let value = json!({"offline":true,"unavailable":rows.len() - ready.len(),"routes":ready});
+        return runtime::stdout_line(format_args!("{value}")).map(|_| 0);
     }
     let warnings = version_warnings(&rows);
     for warning in &warnings {
@@ -574,9 +631,6 @@ async fn main_entry_inner(argv: Vec<String>) -> Result<i32> {
         .await?;
         return Ok(0);
     }
-    if command == "delegate" && args.positional.first().is_some_and(|v| v == "implement") {
-        crate::hooks::pre_delegate_implement(&args).await?;
-    }
     let config = Config::load()?;
     match command.as_str() {
         "recommend" => crate::scorecard::recommend_command(&config, &args),
@@ -629,6 +683,15 @@ async fn main_entry_inner(argv: Vec<String>) -> Result<i32> {
             Ok(0)
         }
         "doctor" => {
+            if args.has("brief")
+                && ["updates", "models", "live"]
+                    .iter()
+                    .any(|key| args.has(key))
+            {
+                bail!(
+                    "doctor --brief is offline and cannot be combined with --updates, --models or --live"
+                );
+            }
             if args.has("updates") {
                 crate::updates::command(&config, args.has("json")).await
             } else if args.has("models") {

@@ -3,6 +3,7 @@
 use crate::{
     args::Args,
     config::{Config, Route},
+    hooks::HostSignals,
     review,
     runtime::{self, Attempt, OutputContext, OutputLock},
 };
@@ -32,7 +33,7 @@ use adapters::controlled_route;
 #[path = "implement_tests.rs"]
 mod tests;
 
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq, Eq)]
 struct GitSnapshot {
     head: Option<String>,
     branch: Option<String>,
@@ -421,11 +422,13 @@ async fn preflight(
     run: &Implementation,
     executable: &Path,
     args: &Args,
+    signals: &mut HostSignals,
 ) -> Result<Option<Value>> {
     let temp = runtime::state_dir()
         .join("probe")
         .join(uuid::Uuid::new_v4().to_string());
     fs::create_dir_all(&temp)?;
+    let _temp_cleanup = review::DirCleanup(temp.clone());
     let temp = fs::canonicalize(&temp)?;
     let mut probe = Args::default();
     probe.set("cwd", temp.display());
@@ -434,10 +437,17 @@ async fn preflight(
     let ctx = OutputContext::new(&probe, "preflight", false)?;
     let result = run
         .adapter
-        .probe(config, &run.route, executable, &probe, &ctx)
+        .probe(config, &run.route, executable, &probe, &ctx, signals)
         .await;
-    ctx.finish(0)?;
-    let _ = fs::remove_dir_all(&temp);
+    let cancelled = result
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .is_some_and(|failure| failure["status"] == "cancelled");
+    if cancelled {
+        ctx.save_status(json!({"status":"cancelled","complete":false}))?;
+    }
+    ctx.finish(i32::from(cancelled))?;
     result
 }
 fn prepend_paths(config: &Config, args: &Args) -> Result<Vec<PathBuf>> {
@@ -493,6 +503,8 @@ pub async fn command(config: &Config, args: &Args) -> Result<i32> {
     }
     let args = &defaults;
     let run = Implementation::resolve(config, args)?;
+    let verification = crate::hooks::Verification::from_args(args)?;
+    crate::hooks::hook_timeout(args)?;
     let target = run.route.id.as_str();
     for option in ["resume", "fallback", "outdir"] {
         if args.has(option) {
@@ -520,6 +532,7 @@ pub async fn command(config: &Config, args: &Args) -> Result<i32> {
     if !seconds.is_finite() || seconds <= 0.0 {
         bail!("--timeout must be positive seconds");
     }
+    let mut signals = HostSignals::subscribe()?;
     let _workspace_lock = OutputLock::acquire(&[(cwd.clone(), true)])?;
     let ctx = OutputContext::new(args, "implement", false)?;
     let registration = Registration::new(&cwd)?;
@@ -533,14 +546,74 @@ pub async fn command(config: &Config, args: &Args) -> Result<i32> {
         &cwd,
         &attempt,
         &run,
-        (seconds, started),
-        registration.record["started_ms"].as_i64().unwrap(),
+        (
+            seconds,
+            started,
+            registration.record["started_ms"].as_i64().unwrap(),
+        ),
+        &mut signals,
     )
     .await;
     let mut result = match operation {
         Ok(result) => result,
         Err(error) => json!({"status":"error","complete":false,"error":format!("{error:#}")}),
     };
+    if result["status"] == "ok"
+        && let Some(verification) = verification
+    {
+        let mut outcome = async {
+            let before_verify = snapshot(&cwd)?;
+            let mut outcome = verification.run(&cwd, config, &mut signals).await?;
+            match snapshot(&cwd) {
+                Ok(after) if before_verify != after => {
+                    outcome["worktree_changed"] = json!(true);
+                    outcome["changed_files"] = json!(changed_files(&before_verify, &after));
+                    outcome["git_identity_changed"] = json!(
+                        before_verify.head != after.head || before_verify.branch != after.branch
+                    );
+                    outcome["git_status_changed"] =
+                        json!(before_verify.status_porcelain != after.status_porcelain);
+                    if outcome["status"] == "passed" {
+                        outcome["status"] = json!("worktree_changed");
+                    }
+                }
+                Err(error) => {
+                    outcome["git_check_error"] = json!(error.to_string());
+                    if outcome["status"] == "passed" {
+                        outcome["status"] = json!("git_check_failed");
+                    }
+                }
+                _ => {}
+            }
+            Ok::<_, anyhow::Error>(outcome)
+        }
+        .await
+        .unwrap_or_else(
+            |error| json!({"status":"error","exit_code":null,"error":error.to_string()}),
+        );
+        let passed = outcome["status"] == "passed";
+        if passed {
+            outcome.as_object_mut().unwrap().remove("stdout_tail");
+            outcome.as_object_mut().unwrap().remove("stderr_tail");
+            let summary = result["output"].as_str().unwrap_or_default();
+            result["output"] = json!(format!(
+                "{summary}\n\n## 宿主验证\n\n验证命令通过，退出码 0。\n"
+            ));
+        } else {
+            result["execution_status"] = json!("ok");
+            result["status"] = json!(if outcome["status"] == "cancelled" {
+                "cancelled"
+            } else {
+                "verification_failed"
+            });
+            result["complete"] = json!(false);
+            result["error"] = json!(format!("host verification: {}", outcome["status"]));
+            let path = attempt.dir.join("verification.json");
+            attempt.write("verification.json", &serde_json::to_vec_pretty(&outcome)?)?;
+            result["verification_details"] = json!(path);
+        }
+        result["verification"] = outcome;
+    }
     result["route"] = json!(target);
     result["run_id"] = json!(ctx.run_id);
     result["attempt_id"] = json!(attempt.id);
@@ -614,8 +687,8 @@ async fn execute(
     cwd: &Path,
     attempt: &Attempt,
     run: &Implementation,
-    (seconds, started): (f64, Instant),
-    since: i64,
+    (seconds, started, since): (f64, Instant, i64),
+    signals: &mut HostSignals,
 ) -> Result<Value> {
     let root = git_path(cwd, "--show-toplevel")?;
     if root != cwd {
@@ -677,13 +750,46 @@ async fn execute(
             return Ok(base);
         }
     };
+    let remaining = (seconds - started.elapsed().as_secs_f64()).max(0.0);
+    let hook_budget = std::time::Duration::from_secs_f64(
+        remaining.min(crate::hooks::hook_timeout(args)?.as_secs_f64()),
+    );
+    let hook = crate::hooks::pre_delegate_implement(cwd, &config, args, hook_budget, signals).await;
+    let hook = match hook {
+        Ok(hook) => hook,
+        Err(error) => Some(json!({"status":"hook_failed","error":format!("{error:#}")})),
+    };
+    if let Some(hook) = hook {
+        base["hook"] = hook;
+        if base["hook"]["status"] != "ok" {
+            base["status"] = base["hook"]["status"].clone();
+            base["error"] = base["hook"]["error"].clone();
+            base["complete"] = json!(false);
+            base["model_calls"] = json!(0);
+            return Ok(base);
+        }
+        let after_hook = snapshot(cwd)?;
+        if after_hook != before {
+            base["status"] = json!("hook_worktree_changed");
+            base["error"] = json!(
+                "pre_delegate_implement hook changed the Git-visible worktree; dispatch refused"
+            );
+            base["hook_changed_files"] = json!(changed_files(&before, &after_hook));
+            base["git_after_hook"] = after_hook.summary()?;
+            base["complete"] = json!(false);
+            base["model_calls"] = json!(0);
+            return Ok(base);
+        }
+        attempt.update(json!({"hook":base["hook"]}))?;
+    }
     if args.has("preflight")
-        && let Some(failure) = preflight(&config, run, &executable, args).await?
+        && let Some(failure) = preflight(&config, run, &executable, args, signals).await?
     {
         let mut result = base;
         result["status"] = failure["status"].clone();
         result["error"] = failure["error"].clone();
         result["complete"] = json!(false);
+        result["model_calls"] = json!(0);
         result["preflight"] = failure;
         return Ok(result);
     }
@@ -717,17 +823,24 @@ async fn execute(
             json!("total_timeout: implementation preparation exhausted seconds budget");
         return Ok(result);
     }
+    if signals.pending().await {
+        base["status"] = json!("cancelled");
+        base["error"] = json!("implementation cancelled before adapter invocation");
+        base["complete"] = json!(false);
+        base["model_calls"] = json!(0);
+        return Ok(base);
+    }
     execution_args.set("timeout", remaining);
     execution_args.flags.insert("implementation-task".into());
     attempt.update(json!({"pool":route.pool,"family":route.family,"inputBytes":prompt.len(),"model_calls":1,"sandbox":adapter.sandbox,"model":base["model"],"model_source":base["model_source"]}))?;
     let (response, events) = adapter
         .run(
             &config,
-            route,
-            &executable,
+            (route, &executable),
             &execution_args,
             &prompt,
             attempt,
+            Some(signals),
         )
         .await?;
     // Inspect both independently even when the CLI failed or Git metadata was damaged.
@@ -801,6 +914,9 @@ async fn execute(
             result["status"] = value["status"].clone();
             result["complete"] = value["complete"].clone();
             result["error"] = value["error"].clone();
+            if value["model_calls"] == 0 {
+                result["model_calls"] = json!(0);
+            }
             result["response"] = value;
         }
         Err(error) => {

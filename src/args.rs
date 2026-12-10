@@ -38,6 +38,10 @@ impl Args {
             "network",
             "allow-same-family",
             "strict-blind",
+            "trust-hooks",
+            "with-consensus",
+            "brief",
+            "stable-prefix",
         ];
         let mut result = Self {
             raw: tokens.to_vec(),

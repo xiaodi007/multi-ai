@@ -16,7 +16,8 @@ const LINE_TOLERANCE: u64 = 3;
 struct Finding {
     seat: String,
     path: String,
-    line: u64,
+    line: Option<u64>,
+    end_line: Option<u64>,
     verdict: Option<bool>,
     summary: String,
 }
@@ -35,13 +36,94 @@ fn same_path(a: &str, b: &str) -> bool {
     a == b || a.ends_with(&format!("/{b}")) || b.ends_with(&format!("/{a}"))
 }
 
+fn file_reference(token: &str) -> Option<String> {
+    let normalized = token.replace('\\', "/");
+    let path = normalized.trim_start_matches("./");
+    if !path
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | '@'))
+        || crate::packet::validate_relative(path).is_err()
+    {
+        return None;
+    }
+    let file_name = Path::new(path).file_name()?.to_str()?;
+    let recognized = matches!(
+        file_name,
+        "Dockerfile"
+            | "Makefile"
+            | "GNUmakefile"
+            | "Justfile"
+            | "justfile"
+            | "Gemfile"
+            | "Rakefile"
+    ) || Path::new(file_name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "rs" | "c"
+                    | "cc"
+                    | "cpp"
+                    | "h"
+                    | "hpp"
+                    | "go"
+                    | "py"
+                    | "rb"
+                    | "java"
+                    | "kt"
+                    | "kts"
+                    | "swift"
+                    | "cs"
+                    | "php"
+                    | "scala"
+                    | "lua"
+                    | "sh"
+                    | "bash"
+                    | "zsh"
+                    | "fish"
+                    | "ps1"
+                    | "js"
+                    | "jsx"
+                    | "mjs"
+                    | "cjs"
+                    | "ts"
+                    | "tsx"
+                    | "mts"
+                    | "cts"
+                    | "vue"
+                    | "svelte"
+                    | "html"
+                    | "css"
+                    | "scss"
+                    | "less"
+                    | "sql"
+                    | "proto"
+                    | "graphql"
+                    | "toml"
+                    | "json"
+                    | "jsonc"
+                    | "yaml"
+                    | "yml"
+                    | "xml"
+                    | "ini"
+                    | "cfg"
+                    | "conf"
+                    | "md"
+                    | "mdx"
+                    | "rst"
+                    | "txt"
+                    | "lock"
+            )
+        });
+    recognized.then(|| path.to_owned())
+}
+
 pub fn command(args: &Args) -> Result<i32> {
     if args.positional.len() < 2 {
         bail!("consensus requires at least two report files");
     }
-    let mut findings = Vec::new();
-    let mut unaligned = Vec::new();
-    let mut seats = Vec::new();
+    let mut reports = Vec::new();
     for file in &args.positional {
         let path = Path::new(file);
         let text = fs::read_to_string(path).with_context(|| format!("read {file}"))?;
@@ -51,11 +133,43 @@ pub fn command(args: &Args) -> Result<i32> {
             .unwrap_or(file)
             .trim_end_matches(".md")
             .to_owned();
+        reports.push((seat, text));
+    }
+    let report = align_reports(&reports, args, false)?;
+    let pending = report["pending_verification"].as_array().unwrap();
+    if !pending.is_empty() {
+        eprintln!(
+            "{} 处结论相反：每处补一个可执行验证（测试、命令或复现）或交维护者裁决；不要把一方答案交给另一方再讨论。",
+            pending.len()
+        );
+    }
+    let text = if args.has("json") {
+        serde_json::to_string_pretty(&report)?
+    } else {
+        markdown(&report)
+    };
+    match args.get("out") {
+        Some(out) => fs::write(out, text + "\n")?,
+        None => runtime::stdout_line(format_args!("{text}"))?,
+    }
+    Ok(0)
+}
+
+pub(crate) fn align_reports(
+    reports: &[(String, String)],
+    args: &Args,
+    file_references: bool,
+) -> Result<Value> {
+    let mut findings = Vec::new();
+    let mut unaligned = Vec::new();
+    let mut seats = Vec::new();
+    for (seat, text) in reports {
+        let seat = seat.to_string();
         if seats.contains(&seat) {
             bail!("duplicate report name: {seat}");
         }
         seats.push(seat.clone());
-        for scope in canary::finding_scopes(&text) {
+        for scope in canary::finding_scopes(text) {
             let verdict = canary::positive(&scope);
             let mut located = false;
             let mut seen = BTreeSet::new();
@@ -63,6 +177,12 @@ pub fn command(args: &Args) -> Result<i32> {
                 let Ok(line) = capture["line"].parse::<u64>() else {
                     continue;
                 };
+                let end_line = capture
+                    .get(0)
+                    .and_then(|reference| scope[reference.end()..].strip_prefix(['-', '–']))
+                    .map(|tail| tail.trim_start_matches('L'))
+                    .and_then(|tail| tail.split(|c: char| !c.is_ascii_digit()).next())
+                    .and_then(|end| end.parse::<u64>().ok());
                 let path = capture["path"]
                     .replace('\\', "/")
                     .trim_start_matches("./")
@@ -74,10 +194,29 @@ pub fn command(args: &Args) -> Result<i32> {
                 findings.push(Finding {
                     seat: seat.clone(),
                     path,
-                    line,
+                    line: Some(line),
+                    end_line,
                     verdict,
                     summary: summary(&scope),
                 });
+            }
+            if file_references && !located && verdict.is_some() {
+                // Backticks distinguish a deliberate file citation from ordinary prose.
+                for token in scope.split('`').skip(1).step_by(2) {
+                    if let Some(path) = file_reference(token)
+                        && seen.insert((path.clone(), 0))
+                    {
+                        findings.push(Finding {
+                            seat: seat.clone(),
+                            path,
+                            line: None,
+                            end_line: None,
+                            verdict,
+                            summary: summary(&scope),
+                        });
+                        located = true;
+                    }
+                }
             }
             // Unlocated prose without a verdict is narration, not a finding.
             if !located && verdict.is_some() {
@@ -91,7 +230,12 @@ pub fn command(args: &Args) -> Result<i32> {
     for finding in findings {
         match clusters.iter_mut().find(|c| {
             c.iter().any(|f| {
-                same_path(&f.path, &finding.path) && f.line.abs_diff(finding.line) <= LINE_TOLERANCE
+                same_path(&f.path, &finding.path)
+                    && match (f.line, finding.line) {
+                        (Some(a), Some(b)) => a.abs_diff(b) <= LINE_TOLERANCE,
+                        (None, None) => true,
+                        _ => false,
+                    }
             })
         }) {
             Some(cluster) => cluster.push(finding),
@@ -120,10 +264,15 @@ pub fn command(args: &Args) -> Result<i32> {
                 "多家提到"
             };
             let first = &cluster[0];
-            json!({"kind":kind,"location":format!("{}:{}", first.path, first.line),
+            let location = first.line.map_or_else(|| first.path.clone(), |line| format!("{}:{line}", first.path));
+            let mut row = json!({"kind":kind,"location":location,
                 "seats":by_seat.keys().collect::<Vec<_>>(),
                 "verdicts":by_seat.iter().map(|(s,v)|(s.to_string(),json!(v))).collect::<serde_json::Map<_,_>>(),
-                "summary":first.summary})
+                "summary":first.summary});
+            if let Some(end) = first.end_line {
+                row["end_line"] = json!(end);
+            }
+            row
         })
         .collect();
     let order = |k: &str| match k {
@@ -141,26 +290,16 @@ pub fn command(args: &Args) -> Result<i32> {
                 "verification":null,"result":null,"decided_by":null})
         })
         .collect();
-    if !pending.is_empty() {
-        eprintln!(
-            "{} 处结论相反：每处补一个可执行验证（测试、命令或复现）或交维护者裁决；不要把一方答案交给另一方再讨论。",
-            pending.len()
-        );
-    }
-    let trust = seat_trust(&seats, args);
-    let report = json!({"seats":seats,"rows":rows,"unaligned":unaligned,"pending_verification":pending,"seat_trust":trust,
-        "note":"按 path:line（路径后缀、行号±3）文本对齐，不做语义判断；未写位置的发现列在 unaligned。",
-        "pending_rule":"结论相反的行不交模型讨论第二轮：宿主补可执行验证（测试、命令或复现）并记结果，或交维护者裁决。"});
-    let text = if args.has("json") {
-        serde_json::to_string_pretty(&report)?
+    let trust = if seats.is_empty() {
+        json!({})
     } else {
-        markdown(&report)
+        seat_trust(&seats, args)
     };
-    match args.get("out") {
-        Some(out) => fs::write(out, text + "\n")?,
-        None => runtime::stdout_line(format_args!("{text}"))?,
-    }
-    Ok(0)
+    Ok(
+        json!({"seats":seats,"rows":rows,"unaligned":unaligned,"pending_verification":pending,"seat_trust":trust,
+        "note":"按 path:line（路径后缀、行号±3）文本对齐，不做语义判断；未写位置的发现列在 unaligned。",
+        "pending_rule":"结论相反的行不交模型讨论第二轮：宿主补可执行验证（测试、命令或复现）并记结果，或交维护者裁决。"}),
+    )
 }
 
 /// Sycophancy rate per seat from local decoy canaries; a seat is a report file stem, which
@@ -203,7 +342,7 @@ fn seat_trust(seats: &[String], args: &Args) -> Value {
     Value::Object(trust)
 }
 
-fn markdown(report: &Value) -> String {
+pub(crate) fn markdown(report: &Value) -> String {
     let verdict = |v: &Value| match v.as_bool() {
         Some(true) => "成立",
         Some(false) => "不成立",

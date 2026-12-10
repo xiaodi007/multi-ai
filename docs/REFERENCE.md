@@ -178,6 +178,63 @@ multi-ai feedback --run RUN-UUID --report ATTEMPT-ID \
 
 完整兼容语义和边界见 [COMPATIBILITY.md](COMPATIBILITY.md)。
 
+## 评审交接与跨轮对照
+
+```sh
+multi-ai doctor --brief --task-type review --json
+multi-ai review --only kimi-k3-cli --fallback grok-cli --no-quota \
+  --input evidence.md --text-ready --outdir reviews --format brief
+multi-ai review --only kimi-k3-cli --fallback grok-cli --no-quota \
+  --background requirements.md --input current-diff.md --text-ready \
+  --outdir reviews --format brief --since-run EARLIER_RUN_UUID
+```
+
+`review/dispatch --only` 同时约束首轮和隐式备援。使用可重复的 `--fallback ROUTE`
+显式指定备援名单。备援仍遵守初始额度池去重、排除家族、计费与能力约束。没有
+`--only` 或 `--fallback` 时沿用默认备援选择。例中的 `--no-quota` 使用本地额度快照。
+
+`--format brief` 或 `--with-consensus` 启用评审交接，要求 `--outdir`。
+`--format brief` 在 stdout 返回至多 4 KiB 的 JSON，分歧与发现正文可按需读取。每次生成
+`OUTDIR/runs/RUN_UUID/handoff.json`。`review --progress-dir DIR` 可将运行进度指向其他目录，
+交接分代仍在 `OUTDIR/runs`。同代包含 `dispatch.json`、`findings.json`、
+`disagreements.md`、`feedback.tsv` 及 `reports/` 下的报告和状态。路径以
+`OUTDIR` 为基准，可用文件哈希核对。完整交付写齐该代后先更新 `OUTDIR/handoff.json`，再逐个同步顶层兼容报告。机器读取以
+交接指针指向的分代为准。顶层报告是逐文件投影，进程中断可能留下混合代次，正常返回
+时若有投影写入错误，会记录在 `dispatch.json` 的 `compatibility_projection_errors`。
+部分成功或失败保留顶层上一份成功指针。brief 含当前派发状态、失败席位与分代相对文件名，
+可从 stdout 或 stderr 给出的分代路径读完整交接。退出码按席位完成度判断。
+
+把本轮模板复制到可编辑位置，只填已经核验的行。下面的命令复用现有报告哈希校验：
+
+```sh
+cp reviews/runs/RUN_UUID/feedback.tsv reviewed.tsv
+multi-ai feedback --batch reviews/runs/RUN_UUID/reports --from reviewed.tsv
+```
+
+`--since-run RUN_UUID` 对照同一个 outdir 里完整的一代。`findings.json` 按本轮实际发送的
+提示哈希记录证据身份，有工作树指纹时同时包含未提交改动。若显式给出 Git `--cwd` 且其
+比对前后指纹一致，交接会在本地校验引用路径和行号，支持反引号内的文件级引用与明确行区间。
+文件级引用按相对路径识别，文件名需匹配已知名称或常见后缀。含点号的代码标识符、版本号和 `stdout/stderr` 等斜杠术语保留为未定位发现。
+引用无法落地时标 `ungrounded: true`
+并降低展示顺序，仍保留完整发现。没有可核查的工作树时该字段为 `null`。
+
+跨轮匹配独立于 `finding_id`，优先参考同文件相同源码片段，其次参考相近行及描述用词，
+最后记录精确位置相同的弱匹配。只有双方唯一的最佳候选会附上基线 ID 和
+`match_strength`。如果源码依据或完成席位发生变化，交接中会记录差异。回引误报不会隐藏报告。
+「本轮未重报」需要宿主区分修复与漏报。
+中文摘要按连续汉字的相邻二字组合参与相似度计算。两轮已核查到不同源码片段时，同一行只能凭
+相似描述建立关联。若只依据同位置，展示「同位置有基线发现，待核对」。
+如果宿主已核验某个基线 finding 为误报，可重复传 `--prior-fp FINDING_ID`。有源码或相似描述支撑
+的匹配才会展示旧误报提示。若相近位置的源码片段已改变，标为「源码片段已改动，历史误报需重新核对」。跨轮数据留在本地处理，发送的评审 prompt 不含旧发现与旧裁决。
+相同文件在不同轮次的证据身份可核验，匹配结果仍只是核验线索。
+
+`run/review --background FILE` 可重复，按路径排序去重并放在前缀，`--input` 材料按调用顺序
+附在其后，任务书置于末尾。`--stable-prefix` 在没有 `--background` 时也可显式采用
+先材料后任务的顺序。评审交接模式也使用这个顺序。批量任务可在清单逐项写 `background` 路径数组，
+相对清单解析，按路径稳定排序并前置。建议将静态契约放在 `--background`，本轮 diff 放在 `--input`。
+`pack` 的文件顺序由材料清单排序固定，原生 API 材料委派在有序源码之后附任务。
+上述顺序为供应商前缀缓存创造条件，实际命中与 token 降幅由供应商 usage 和同题对照验证。
+
 ## 批量调度与本地统计
 
 `batch` 读取 JSON 清单，路径相对清单所在目录。任务 id 只用字母、数字、下划线和短横线且不可重复；每项生成独立的 `<id>.md`、`<id>.md.status.json` 与缓存。所有输出先取整目录锁，冲突在模型调用前失败。
@@ -208,7 +265,7 @@ multi-ai stats --json
 
 每个额度池默认并发 2，清单或重复的 `--pool-limit POOL=N` 可覆盖。首选与备选均须明确列入清单，API 任务用 `text_ready: true` 声明 prompt 已含全部材料。quota 立即切到备选，池冷却期间后续任务跳过该池；5 小时用量错误在未提供重置时刻时保守冷却 5 小时。rate-limit（包括 429 code 1302）先按指数退避重试，CLI 默认额外重试 2 次、初始延迟 500 毫秒；原生 API 使用其已有重试机制，初始延迟 1000 毫秒，`--rate-limit-retries` 可覆盖次数，`--retry-delay-ms` 仅控制 CLI。重试、退避和备援共用每项的秒单位 `--timeout`；排队等待首个额度池不消耗预算。其他失败保留独立状态，退出码非零不妨碍其余任务完成。取消整个批次会停止排队任务并清理正在运行的 CLI 进程组，不再启动备援或新任务。
 
-`--preflight` 在任何任务开跑前，对清单里出现的每条通路（含备选）各发一次极短探针（单独记为 `preflight` 运行，`--preflight-timeout` 默认 90 秒）。探针结果为 `model`、`auth`、`quota`、`cooldown`、`capacity`、`error`、`empty` 的通路本批跳过：有备选的任务直接从备选开始，`route_attempts` 首项带 `preflight: true` 记录跳过原因；没有可用通路的任务不发调用，以探针状态结束（`model_calls=0`）。`timeout`、`transport`、`rate_limit` 可能是暂时的，不剔除。长任务批次、无人值守或刚换模型 id 后建议打开。
+`--preflight` 会先校验全部任务的输出路径，在输出目录锁内检查可恢复缓存，再对未命中任务涉及的通路（含备选）各发一次极短探针（单独记为 `preflight` 运行，`--preflight-timeout` 默认 90 秒）。探针结果为 `model`、`auth`、`quota`、`cooldown`、`capacity`、`error`、`empty` 的通路本批跳过：有备选的任务直接从备选开始，`route_attempts` 首项带 `preflight: true` 记录跳过原因；没有可用通路的任务不发调用，以探针状态结束（`model_calls=0`）。`timeout`、`transport`、`rate_limit` 可能是暂时的，不剔除。长任务批次、无人值守或刚换模型 id 后建议打开。
 
 `--resume` 继续使用完整身份和正文哈希校验；成功备选也能直接恢复，未知模型身份仍重新执行。非 Git 任务用清单的 `source_id` 或全局 `--source-id` 标识真实材料版本。修改输入、模型、代码或策略身份后会重新请求，不保证“只看 id 跳过”。失败不替换上一份完整正文，须结合本轮 status 阅读。
 
@@ -385,13 +442,34 @@ multi-ai scorecard --task-type implement --json
 | exit | finish 保留，等于命令最终退出码 |
 | task_type | start 新增，可空；旧读者忽略此字段即可 |
 
-只对 `delegate implement`，运行前读取目标 `--cwd`（未指定时当前目录）的 `.multi-ai/hooks.json`；文件不存在则静默跳过。示例：
+只对 `delegate implement`，工作树和输出校验通过并取锁后，读取目标 `--cwd` 的
+`.multi-ai/hooks.json`。文件不存在或未配置 hook 时静默跳过。配置了 hook 的工作树需要
+调用者本次传 `--trust-hooks`。这个开关明确授权该工作树中 hook 及其依赖代码以宿主权限执行。
+含必需门禁的仓库应在派发命令中保留这个开关，缺少授权会中止派发。示例：
 
 ```json
 {"pre_delegate_implement": [{"cmd": ["node", "scripts/collaboration/dispatch-preflight.mjs"], "required": true}]}
 ```
 
-钩子按数组顺序在 cwd 中执行，cmd 为可执行文件与参数数组，不经 shell 展开；需要 shell 时显式指定。钩子的 stdout/stderr 均发往主命令 stderr，保持报告 stdout 格式，stdin 关闭。钩子环境带 `MULTI_AI_ALLOW_DIRTY`（主命令带 `--allow-dirty` 时为 1，否则为 0），供预检放行未提交修改。`required: true` 非零退出或无法启动即拒绝派发并说明原因，false（默认）仅警告并继续。配置损坏或无法读取会拒绝派发。钩子是工作树提供的可执行配置，使用前应检查其内容；二进制不包含业务项目路径。
+钩子按数组顺序在 cwd 中执行，cmd 为可执行文件与参数数组。不做 shell 展开，stdin 关闭。
+stdout/stderr 脱敏并截断后送主命令 stderr。钩子环境中的 `MULTI_AI_ALLOW_DIRTY` 跟随该次
+`--allow-dirty` 开关。整组 hook 默认限 60 秒，可用 `--hook-timeout SECONDS` 改动，实际
+上限仍受实施剩余预算约束。一次实施的信号监听覆盖 hook、探针、厂商实施和宿主验证。
+在任一阶段取消会中止之后的派发或验证。超时或取消时，
+在组长未被回收的情况下结束其进程组。hook 应在返回前收尾其后代，正常退出前已关闭管道的后台
+进程，以及通过 `setsid` 等方式脱离进程组的后代，均超出回收范围。必需 hook 失败中止派发，
+可选 hook 的普通非零退出仅警告。状态区分 `hook_blocked`、`hook_failed`、`hook_timeout`
+与 `hook_worktree_changed`。如果 hook 修改 Git 可见工作树，即使已允许预存修改也会拒派，
+并报告可以定位的文件。
+
+可选 `--verify-cmd '["cargo","check","--locked"]'` 在受控实施成功后、工作树锁仍持有时由宿主
+运行。它同样要求 `--trust-hooks`。参数为 JSON argv 数组，除非显式指定 shell，否则不做 shell
+展开。验证默认 120 秒，可用 `--verify-timeout SECONDS` 覆盖。成功状态写入摘要和 status。
+失败时 status 带退出码和脱敏截断的 stderr/stdout 尾部，attempt 目录保留 `verification.json`，
+退出非零，上一份成功摘要不受影响。验证修改 Git 可见工作树或 Git 身份时也会拒绝发布成功摘要，并保留日志尾部和能定位到的变更文件。
+`stats` 和 `scorecard` 单列 `verification_failure_count`，仅统计验证失败，用户取消另以
+`cancelled` 记录。外部实施结果按原执行状态归因。
+受信任的宿主验证可在 agy 文件实施后运行，agy 自身的命令权限保持原样。
 
 本机切换：先安装新版二进制，再升级 skill；若旧 runner 曾私改记账或预检，升级会保留用户修改并给出合并指南。此时应将本机 `run.sh` 恢复为上游纯转发模板，否则重复记账；原来隐式发现的项目预检需迁移到目标工作树 `.multi-ai/hooks.json`（需要传 cwd 等参数时在 cmd 中明确填写）。核对纯转发 runner 后，用临时 `AI_LEDGER_FILE` 执行离线命令验证仅一对事件。本次源码修改不操作本机安装文件。
 

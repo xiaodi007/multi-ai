@@ -27,6 +27,16 @@
 
 DEAD aliases 默认失败；`--legacy` 沿用原 successor 路由，不复活停用模型。`text`／旧 `llm-run` 未指定 `--out` 时 stdout 输出正文／JSON；指定后所选格式写文件，stdout 打印 `Wrote <path>`。stderr 记录调度提示与进度，`--quiet` 控制提示。新增 run/attempt 身份用于追踪，不能把它们当作内容证据。
 
+### 评审派发与实施钩子
+
+- `review/dispatch --only` 约束首选及其隐式备援。依赖名单外备援的脚本须显式传
+  `--fallback ROUTE`。可重复指定，仍受池、权限、家族与费用过滤。
+- 仓库配置的实施 hook 需要本次调用显式传 `--trust-hooks`，在 Git 顶层、干净度与取锁
+  检查通过后运行。已部署必需项目门禁的脚本需同时更新该参数。
+- 评审分代交接由 `--format brief`、`--with-consensus` 或 `--since-run` 显式启用。
+  新的机读交接按本轮 generation 读取，原报告布局仍提供兼容出口。批次 `--preflight`
+  只对缓存未命中任务涉及的通路发探针。
+
 ## 原生 API 与厂商 CLI
 
 API 客户端无需 Python／Node。保持 GLM 默认流式、K3 high/max 默认流式、K3 的 `reasoning_effort` 与 K2.x 的 `thinking` 协议差异、always-thinking 模型以及原模型 guard。显式模型不被环境变量覆盖；角色模型按 profiles 的 modelEnv 解析。图片只允许匹配模型能力的通路。

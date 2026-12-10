@@ -6,7 +6,7 @@ use crate::{
     delegate_cli,
     packet::Packet,
     review,
-    runtime::{self, Attempt, OutputContext, OutputLock},
+    runtime::{self, Attempt, OutputContext, OutputLock, write_generation},
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -335,10 +335,10 @@ fn protect_secrets(config: &Config, text: &str) -> Result<()> {
     Ok(())
 }
 fn request_messages(packet: &Packet, task: &str, role: &str, api: bool) -> Result<Value> {
-    let mut user = format!(
-        "Task role: {role}\nUser task and acceptance criteria:\n{task}\nAuthorized packet: {}\n",
-        packet.manifest.packet_hash
-    );
+    let mut user = format!("Task role: {role}\n");
+    if !api {
+        user.push_str(&format!("Authorized packet: {}\n", packet.hash()));
+    }
     if api {
         let mut bytes = 0usize;
         for file in &packet.manifest.files {
@@ -356,6 +356,7 @@ fn request_messages(packet: &Packet, task: &str, role: &str, api: bool) -> Resul
     } else {
         user.push_str("Use only the multi-ai MCP list/search/read tools to obtain evidence. Start by listing scope; read source lines and source hash. No repository content is preloaded.\n");
     }
+    user.push_str(&format!("\nUser task and acceptance criteria:\n{task}\n"));
     Ok(json!([{"role":"system","content":SCHEMA},{"role":"user","content":user}]))
 }
 fn invocation_count(attempt: &Attempt) -> usize {
@@ -420,24 +421,6 @@ fn safe_output_layout(dir: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-fn write_generation(
-    dir: &Path,
-    artifacts: &[(&str, String)],
-    mut checkpoint: impl FnMut(usize) -> Result<()>,
-) -> Result<Value> {
-    let mut files = json!({});
-    for (index, (name, content)) in artifacts.iter().enumerate() {
-        let path = dir.join(name);
-        runtime::atomic_text(&path, content)?;
-        let hash = runtime::sha256(content.as_bytes());
-        if runtime::sha256(&fs::read(&path)?) != hash {
-            bail!("generation hash mismatch");
-        }
-        files[*name] = json!({"sha256":hash});
-        checkpoint(index)?;
-    }
-    Ok(files)
 }
 /// All files in a generation are written before this pointer becomes visible.
 fn publish_bundle(

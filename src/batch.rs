@@ -16,6 +16,8 @@ use tokio::sync::{Semaphore, watch};
 struct Job {
     id: String,
     prompt_file: PathBuf,
+    #[serde(default)]
+    background: Vec<PathBuf>,
     cwd: PathBuf,
     route: String,
     #[serde(default)]
@@ -76,6 +78,7 @@ async fn preflight(config: &Config, ids: &[String], args: &Args) -> Result<HashM
         .join("probe")
         .join(uuid::Uuid::new_v4().to_string());
     fs::create_dir_all(&temp)?;
+    let _cleanup = review::DirCleanup(temp.clone());
     let mut probe = Args::default();
     probe.set("cwd", temp.display());
     probe.set("timeout", args.get("preflight-timeout").unwrap_or("90"));
@@ -99,7 +102,6 @@ async fn preflight(config: &Config, ids: &[String], args: &Args) -> Result<HashM
     }
     drop(pending);
     ctx.finish(0)?;
-    let _ = fs::remove_dir_all(&temp);
     Ok(failed)
 }
 /// Pre-filled `feedback --batch` TSV: one row per job with a bound report, so recording
@@ -191,54 +193,13 @@ pub async fn command(config: &Config, args: &Args) -> Result<i32> {
         bail!("pool limits must be positive and within semaphore capacity");
     }
     let base = path.parent().unwrap_or(Path::new("."));
+    let outdir = crate::runtime::normalize_path(Path::new(
+        args.get("outdir").context("batch requires --outdir DIR")?,
+    ))?;
     let mut ids = HashSet::new();
-    let mut prepared = Vec::new();
-    let mut pools = HashMap::new();
-    let mut auto_routes = HashMap::new();
-    for job in &jobs.jobs {
-        if job.route == "auto" {
-            let task = job
-                .task_type
-                .as_deref()
-                .or(args.get("task-type"))
-                .context("route auto requires task_type")?;
-            auto_routes
-                .entry((
-                    task.to_owned(),
-                    job.text_ready,
-                    fs::canonicalize(relative(base, &job.cwd))?,
-                ))
-                .or_insert_with(Vec::new);
-        }
-    }
-    for ((task, text_ready, cwd), routes) in &mut auto_routes {
-        let count = jobs
-            .jobs
-            .iter()
-            .filter(|j| {
-                j.route == "auto"
-                    && j.text_ready == *text_ready
-                    && j.task_type.as_deref().or(args.get("task-type")) == Some(task.as_str())
-                    && fs::canonicalize(relative(base, &j.cwd)).is_ok_and(|p| p == *cwd)
-            })
-            .count();
-        let mut selection = args.clone();
-        selection.set("cwd", cwd.to_string_lossy());
-        *routes = match crate::scorecard::allocation(config, task, count, *text_ready, &selection) {
-            Ok(routes) => routes,
-            // Cooldown does not invalidate an intact cached result. A route hint is
-            // only used for a strict cache probe below, never as proof of success.
-            Err(error)
-                if args.has("resume")
-                    && error.to_string() == "no eligible routes outside cooldown" =>
-            {
-                Vec::new()
-            }
-            Err(error) => return Err(error),
-        };
-        routes.reverse();
-    }
-    for mut job in jobs.jobs {
+    let mut auto_counts = HashMap::new();
+    let mut parsed = Vec::new();
+    for job in jobs.jobs {
         if job.id.is_empty()
             || job.id == "."
             || job.id == ".."
@@ -250,12 +211,72 @@ pub async fn command(config: &Config, args: &Args) -> Result<i32> {
         {
             bail!("invalid or duplicate job id: {}", job.id);
         }
-        let automatic = job.route == "auto";
-        if automatic {
-            if args.has("resume")
-                && let Some(outdir) = args.get("outdir")
-            {
-                let path = Path::new(outdir).join(format!("{}.md.cache.json", job.id));
+        crate::runtime::job_output_paths(&outdir, &job.id)?;
+        crate::canary::validate(&job.canaries)?;
+        for route in &job.fallback {
+            config.route(route, false)?;
+        }
+        let prompt_path = relative(base, &job.prompt_file);
+        let mut prompt = fs::read_to_string(&prompt_path)?;
+        if !job.background.is_empty() {
+            let mut materials = Args::default();
+            materials.values.insert(
+                "background".into(),
+                job.background
+                    .iter()
+                    .map(|path| relative(base, path).to_string_lossy().into_owned())
+                    .collect(),
+            );
+            prompt =
+                review::append_material(&prompt_path.to_string_lossy(), prompt, false, &materials)?
+                    .0;
+        }
+        let cwd = fs::canonicalize(relative(base, &job.cwd))?;
+        if !cwd.is_dir() {
+            bail!("job cwd must be a directory");
+        }
+        let auto_key = if job.route == "auto" {
+            let task = job
+                .task_type
+                .as_deref()
+                .or(args.get("task-type"))
+                .context("route auto requires task_type")?;
+            let key = (task.to_owned(), job.text_ready, cwd.clone());
+            *auto_counts.entry(key.clone()).or_insert(0) += 1;
+            Some(key)
+        } else {
+            config.route(&job.route, false)?;
+            None
+        };
+        parsed.push((job, cwd, prompt, auto_key));
+    }
+    let ctx = OutputContext::new(args, "batch", true)?;
+    let mut auto_routes = HashMap::new();
+    for ((task, text_ready, cwd), count) in auto_counts {
+        let mut selection = args.clone();
+        selection.set("cwd", cwd.to_string_lossy());
+        let mut routes =
+            match crate::scorecard::allocation(config, &task, count, text_ready, &selection) {
+                Ok(routes) => routes,
+                // A current cooldown still allows an authorized complete cache hit.
+                Err(error)
+                    if args.has("resume")
+                        && error.to_string() == "no eligible routes outside cooldown" =>
+                {
+                    Vec::new()
+                }
+                Err(error) => return Err(error),
+            };
+        routes.reverse();
+        auto_routes.insert((task, text_ready, cwd), routes);
+    }
+    let mut work = Vec::new();
+    let mut pools = HashMap::new();
+    for (mut job, cwd, prompt, auto_key) in parsed {
+        let automatic = auto_key.is_some();
+        if let Some(auto_key) = auto_key {
+            if args.has("resume") {
+                let path = outdir.join(format!("{}.md.cache.json", job.id));
                 let cached = fs::symlink_metadata(&path)
                     .ok()
                     .filter(|m| m.is_file() && m.len() <= 32 * 1024 * 1024)
@@ -281,23 +302,13 @@ pub async fn command(config: &Config, args: &Args) -> Result<i32> {
                 }
             }
 
-            let task_type = job
-                .task_type
-                .as_deref()
-                .or(args.get("task-type"))
-                .context("route auto requires task_type")?;
             job.route = auto_routes
-                .get_mut(&(
-                    task_type.to_owned(),
-                    job.text_ready,
-                    fs::canonicalize(relative(base, &job.cwd))?,
-                ))
+                .get_mut(&auto_key)
                 .unwrap()
                 .pop()
                 .or_else(|| job.resume_routes.first().cloned())
                 .context("no eligible auto route or authorized resume candidate")?;
         }
-        crate::canary::validate(&job.canaries)?;
         for name in std::iter::once(&job.route).chain(job.fallback.iter()) {
             let route = config.route(name, false)?;
             pools.entry(route.pool.clone()).or_insert_with(|| {
@@ -305,11 +316,6 @@ pub async fn command(config: &Config, args: &Args) -> Result<i32> {
                     *jobs.pool_limits.get(&route.pool).unwrap_or(&2),
                 ))
             });
-        }
-        let prompt = fs::read_to_string(relative(base, &job.prompt_file))?;
-        let cwd = fs::canonicalize(relative(base, &job.cwd))?;
-        if !cwd.is_dir() {
-            bail!("job cwd must be a directory");
         }
         let mut options = args.clone();
         if automatic {
@@ -326,37 +332,69 @@ pub async fn command(config: &Config, args: &Args) -> Result<i32> {
         if job.text_ready {
             options.flags.insert("text-ready".into());
         }
-        prepared.push((job, options, prompt));
-    }
-    args.get("outdir").context("batch requires --outdir DIR")?;
-    let ctx = OutputContext::new(args, "batch", true)?;
-    let unavailable = if args.has("preflight") {
-        let mut routes = Vec::new();
-        for (job, _, _) in &prepared {
-            for id in std::iter::once(&job.route).chain(job.fallback.iter()) {
-                if !routes.contains(id) {
-                    routes.push(id.clone());
-                }
-            }
+        let budget = options
+            .get("timeout")
+            .map(str::parse)
+            .transpose()?
+            .unwrap_or(config.route(&job.route, false)?.default_timeout as f64);
+        if budget <= 0.0
+            || std::time::Duration::try_from_secs_f64(budget)
+                .ok()
+                .and_then(|duration| std::time::Instant::now().checked_add(duration))
+                .is_none()
+        {
+            bail!(
+                "job {} timeout must be a supported positive duration",
+                job.id
+            );
         }
-        preflight(config, &routes, args).await?
-    } else {
-        HashMap::new()
-    };
-    let unavailable = &unavailable;
-    // Preflight every job before the first adapter invocation.
-    let mut work = Vec::new();
-    for (job, options, prompt) in prepared {
+        // Recheck all derived paths under the directory lock before probing any route.
         let mut child = ctx.job_output(&job.id)?;
         child.task_type = options.get("task-type").map(str::to_owned);
         child.canaries = job.canaries.clone();
-        work.push((child, job, options, prompt));
+        work.push((child, job, options, prompt, budget));
     }
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut pending_work = Vec::new();
+    let mut probe_routes = Vec::new();
+    for (child, job, options, prompt, budget) in work {
+        let ids: Vec<_> = std::iter::once(&job.route).chain(&job.fallback).collect();
+        let resume_ids = if job.resume_routes.is_empty() {
+            ids.clone()
+        } else {
+            job.resume_routes.iter().collect()
+        };
+        let resume_routes = resume_ids
+            .iter()
+            .map(|id| config.route(id, false))
+            .collect::<Result<Vec<_>>>()?;
+        let restored =
+            review::resume_candidate(config, &resume_routes, &options, &prompt, &child, false)
+                .await;
+        if args.has("preflight") && matches!(&restored, Ok(None)) {
+            for id in ids {
+                if !probe_routes.contains(id) {
+                    probe_routes.push(id.clone());
+                }
+            }
+        }
+        pending_work.push((child, job, options, prompt, budget, restored));
+    }
+    let unavailable = if probe_routes.is_empty() {
+        HashMap::new()
+    } else {
+        tokio::select! {
+            biased;
+            _ = interrupt.recv() => { cancel_tx.send_replace(true); HashMap::new() }
+            _ = terminate.recv() => { cancel_tx.send_replace(true); HashMap::new() }
+            result = preflight(config, &probe_routes, args) => result?,
+        }
+    };
+    let unavailable = &unavailable;
     let mut pending = FuturesUnordered::new();
-    for (child, job, options, prompt) in work {
+    for (child, job, options, prompt, budget, restored) in pending_work {
         let pools = &pools;
         let mut cancellation = cancel_rx.clone();
         pending.push(async move {
@@ -368,31 +406,9 @@ pub async fn command(config: &Config, args: &Args) -> Result<i32> {
                     .chain(job.fallback.iter())
                     .map(|id| config.route(id, false))
                     .collect::<Result<Vec<_>>>()?;
-                let budget: f64 = options
-                    .get("timeout")
-                    .map(str::parse)
-                    .transpose()?
-                    .unwrap_or(routes[0].default_timeout as f64);
-                if !budget.is_finite() || budget <= 0.0 {
-                    bail!("timeout must be finite and positive");
-                }
-                let budget_duration = std::time::Duration::try_from_secs_f64(budget)
-                    .context("timeout exceeds supported duration")?;
-                if std::time::Instant::now().checked_add(budget_duration).is_none() {
-                    bail!("timeout exceeds supported duration");
-                }
-                let resume_routes = if job.resume_routes.is_empty() { routes.clone() } else {
-                    job.resume_routes.iter().map(|id|config.route(id,false)).collect::<Result<Vec<_>>>()?
-                };
-                if let Some(result) =
-                    review::resume_candidate(config, &resume_routes, &options, &prompt, &child, false)
-                        .await?
-                {
-                    return Ok(if *cancellation.borrow() {
-                        cancelled(&job.route)
-                    } else {
-                        result
-                    });
+                // An invalid cache is a miss; an error validating the resume context aborts this job.
+                if let Some(result) = restored.context("batch cache recovery failed before dispatch")? {
+                    return Ok(result);
                 }
                 // Routes that failed preflight are skipped but stay visible in the chain.
                 let mut history: Vec<Value> = routes

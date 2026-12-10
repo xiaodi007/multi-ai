@@ -203,80 +203,159 @@ fn concurrent_appends_are_complete_lines() {
     }
 }
 
-fn hook_config(root: &Path, value: Value) {
-    fs::create_dir_all(root.join(".multi-ai")).unwrap();
-    fs::write(root.join(".multi-ai/hooks.json"), value.to_string()).unwrap();
+fn implementation_fixture() -> TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = fixture();
+    let root = temp.path();
+    let tree = root.join("tree");
+    fs::create_dir(&tree).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("/usr/bin/git")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .current_dir(&tree)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "--quiet", "--template="]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "-m",
+        "fixture",
+    ]);
+    fs::create_dir_all(tree.join(".git/info")).unwrap();
+    fs::write(tree.join(".git/info/exclude"), ".multi-ai/\nmarker\n").unwrap();
+    fs::write(root.join("brief.md"), "Test fixture").unwrap();
+    let cli = root.join("codex");
+    fs::write(
+        &cli,
+        r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = -o ]; then shift; printf 'fictional implementation complete' > "$1"; fi
+    shift
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(cli, fs::Permissions::from_mode(0o755)).unwrap();
+    temp
 }
-fn implement(root: &Path) -> Output {
-    command(root)
-        .args([
-            "delegate",
-            "implement",
-            "invalid-route",
-            "--cwd",
-            root.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap()
+fn hook_config(root: &Path, value: Value) {
+    fs::create_dir_all(root.join("tree/.multi-ai")).unwrap();
+    fs::write(root.join("tree/.multi-ai/hooks.json"), value.to_string()).unwrap();
+}
+fn implementation_command(root: &Path) -> Command {
+    let mut command = command(root);
+    command.args([
+        "delegate",
+        "implement",
+        "codex-cli",
+        "--cwd",
+        "tree",
+        "--prompt-file",
+        "brief.md",
+        "--out",
+        "summary.md",
+        "--path-prepend",
+        root.to_str().unwrap(),
+    ]);
+    command
+}
+fn implement(root: &Path, extra: &[&str]) -> Output {
+    implementation_command(root).args(extra).output().unwrap()
 }
 #[test]
 fn absent_hooks_skip_and_required_failure_refuses_dispatch() {
-    let temp = fixture();
-    let baseline = implement(temp.path());
-    assert!(!String::from_utf8_lossy(&baseline.stderr).contains("hook"));
-    fs::remove_file(temp.path().join("events.jsonl")).unwrap();
+    let temp = implementation_fixture();
+    let root = temp.path();
+    let baseline = implement(root, &[]);
+    assert!(
+        baseline.status.success(),
+        "{}",
+        String::from_utf8_lossy(&baseline.stderr)
+    );
     hook_config(
-        temp.path(),
+        root,
         json!({"pre_delegate_implement":[{"cmd":["/bin/sh", "-c", "echo checked > marker; exit 7"],"required":true}]}),
     );
-    let output = implement(temp.path());
+    let denied = implement(root, &[]);
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("--trust-hooks"));
+    assert!(!root.join("tree/marker").exists());
+    fs::write(root.join("tree/dirty"), "").unwrap();
+    let dirty = implement(root, &["--trust-hooks"]);
+    assert!(!dirty.status.success());
+    assert!(!root.join("tree/marker").exists());
+    fs::remove_file(root.join("tree/dirty")).unwrap();
+    fs::remove_file(root.join("events.jsonl")).unwrap();
+    let output = implement(root, &["--trust-hooks"]);
     assert!(!output.status.success());
-    assert!(temp.path().join("marker").exists());
+    assert!(root.join("tree/marker").exists());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("dispatch refused") && stderr.contains('7'));
-    pair(temp.path(), &output);
+    pair(root, &output);
 }
 #[test]
 fn optional_failures_warn_and_successful_hooks_continue_in_order() {
-    let temp = fixture();
-    let baseline = implement(temp.path());
-    fs::remove_file(temp.path().join("events.jsonl")).unwrap();
+    let temp = implementation_fixture();
+    let root = temp.path();
     hook_config(
-        temp.path(),
+        root,
         json!({"pre_delegate_implement":[
         {"cmd":["/bin/sh", "-c", "echo hook-banner; echo first > marker; exit 9"],"required":false},
         {"cmd":["/bin/sh", "-c", "echo second >> marker"],"required":true}]}),
     );
-    let output = implement(temp.path());
-    assert_eq!(output.status.code(), baseline.status.code());
+    let output = implement(root, &["--trust-hooks"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
     assert!(stderr.contains("warning: optional"));
     assert!(stderr.contains("hook-banner"));
-    assert!(output.stdout.is_empty());
-    assert!(stderr.contains(String::from_utf8_lossy(&baseline.stderr).trim()));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("hook-banner"));
     assert_eq!(
-        fs::read_to_string(temp.path().join("marker")).unwrap(),
+        fs::read_to_string(root.join("tree/marker")).unwrap(),
         "first\nsecond\n"
     );
-    pair(temp.path(), &output);
+    pair(root, &output);
 }
 #[test]
 fn malformed_hooks_fail_closed_and_other_commands_ignore_hooks() {
-    let temp = fixture();
+    let temp = implementation_fixture();
+    let root = temp.path();
     hook_config(
-        temp.path(),
+        root,
         json!({"pre_delegate_implement":[{"cmd":[],"required":true}]}),
     );
-    assert!(String::from_utf8_lossy(&implement(temp.path()).stderr).contains("empty hook cmd"));
-    fs::write(temp.path().join(".multi-ai/hooks.json"), "broken json").unwrap();
     assert!(
-        String::from_utf8_lossy(&implement(temp.path()).stderr).contains("invalid pre-hook config")
+        String::from_utf8_lossy(&implement(root, &["--trust-hooks"]).stderr)
+            .contains("empty hook cmd")
     );
-    let output = command(temp.path())
-        .args(["run", "--help"])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
+    fs::write(root.join("tree/.multi-ai/hooks.json"), "broken json").unwrap();
+    assert!(
+        String::from_utf8_lossy(&implement(root, &["--trust-hooks"]).stderr)
+            .contains("invalid pre-hook config")
+    );
+    assert!(
+        command(root)
+            .args(["run", "--help"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
 }
 
 #[test]
@@ -329,28 +408,41 @@ fn cwd_git_identity_matches_the_selected_repository() {
 }
 #[test]
 fn hooks_see_allow_dirty_switch() {
-    let temp = fixture();
+    let temp = implementation_fixture();
+    let root = temp.path();
     hook_config(
-        temp.path(),
+        root,
         json!({"pre_delegate_implement":[{"cmd":["/bin/sh", "-c", "echo $MULTI_AI_ALLOW_DIRTY >> marker"],"required":true}]}),
     );
-    implement(temp.path());
-    let root = temp.path().to_str().unwrap();
-    command(temp.path())
-        .args([
-            "delegate",
-            "implement",
-            "invalid-route",
-            "--cwd",
-            root,
-            "--allow-dirty",
-        ])
-        .output()
-        .unwrap();
+    assert!(implement(root, &["--trust-hooks"]).status.success());
+    assert!(
+        implement(root, &["--trust-hooks", "--allow-dirty"])
+            .status
+            .success()
+    );
     assert_eq!(
-        fs::read_to_string(temp.path().join("marker")).unwrap(),
+        fs::read_to_string(root.join("tree/marker")).unwrap(),
         "0\n1\n"
     );
+}
+
+#[test]
+fn opted_in_verification_failure_keeps_previous_summary() {
+    let temp = implementation_fixture();
+    let root = temp.path();
+    assert!(implement(root, &[]).status.success());
+    let previous = fs::read(root.join("summary.md")).unwrap();
+    let cmd = r#"["/bin/sh","-c","echo fictional failure >&2; exit 7"]"#;
+    let denied = implement(root, &["--verify-cmd", cmd]);
+    assert!(!denied.status.success());
+    let output = implement(root, &["--trust-hooks", "--verify-cmd", cmd]);
+    assert!(!output.status.success());
+    let status: Value =
+        serde_json::from_slice(&fs::read(root.join("summary.md.status.json")).unwrap()).unwrap();
+    assert_eq!(status["status"], "verification_failed");
+    assert_eq!(status["verification"]["exit_code"], 7);
+    assert_eq!(status["verification"]["stderr_tail"], "fictional failure\n");
+    assert_eq!(fs::read(root.join("summary.md")).unwrap(), previous);
 }
 
 fn host() -> String {
@@ -441,4 +533,188 @@ fn stop_never_signals_a_reused_pid() {
     );
     stranger.kill().unwrap();
     let _ = stranger.wait();
+}
+
+#[test]
+fn hook_timeout_cleans_up_descendants_and_releases_worktree() {
+    let temp = implementation_fixture();
+    let root = temp.path();
+    hook_config(
+        root,
+        json!({"pre_delegate_implement":[
+            {"cmd":["/bin/sh","-c","sleep 60 & echo $! > marker"],"required":true}
+        ]}),
+    );
+    let started = std::time::Instant::now();
+    let result = implement(root, &["--trust-hooks", "--hook-timeout", "1"]);
+    assert!(!result.status.success());
+    assert!(started.elapsed() < std::time::Duration::from_secs(15));
+    let status: Value =
+        serde_json::from_slice(&fs::read(root.join("summary.md.status.json")).unwrap()).unwrap();
+    assert_eq!(status["status"], "hook_timeout");
+    assert_eq!(status["model_calls"], 0);
+    let pid = fs::read_to_string(root.join("tree/marker")).unwrap();
+    wait_for(|| {
+        let output = Command::new("/bin/ps")
+            .args(["-p", pid.trim(), "-o", "state="])
+            .output()
+            .unwrap();
+        !output.status.success()
+            || String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .starts_with('Z')
+    });
+    fs::remove_file(root.join("tree/.multi-ai/hooks.json")).unwrap();
+    let next = implement(root, &[]);
+    assert!(
+        next.status.success(),
+        "{}",
+        String::from_utf8_lossy(&next.stderr)
+    );
+}
+
+#[test]
+fn successful_verifier_that_changes_the_worktree_preserves_diagnostics_and_accounting() {
+    let temp = implementation_fixture();
+    let root = temp.path();
+    hook_config(
+        root,
+        json!({"pre_delegate_implement":[
+            {"cmd":["/bin/sh","-c","printf hook > touched-by-hook"],"required":false}
+        ]}),
+    );
+    let hook = implement(root, &["--trust-hooks", "--allow-dirty"]);
+    assert!(!hook.status.success());
+    let path = root.join("summary.md.status.json");
+    let status: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(status["status"], "hook_worktree_changed");
+    assert_eq!(status["hook_changed_files"], json!(["touched-by-hook"]));
+    assert_eq!(status["model_calls"], 0);
+    fs::remove_file(root.join("tree/touched-by-hook")).unwrap();
+    fs::remove_file(root.join("tree/.multi-ai/hooks.json")).unwrap();
+    let result = implement(
+        root,
+        &[
+            "--trust-hooks",
+            "--verify-cmd",
+            r#"["/bin/sh","-c","echo built; echo output >&2; printf fixture > created-by-verifier"]"#,
+        ],
+    );
+    assert!(!result.status.success());
+    let status: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(status["status"], "verification_failed");
+    assert_eq!(status["verification"]["status"], "worktree_changed");
+    assert_eq!(
+        status["verification"]["changed_files"],
+        json!(["created-by-verifier"])
+    );
+    assert_eq!(status["verification"]["stdout_tail"], "built\n");
+    assert_eq!(status["verification"]["stderr_tail"], "output\n");
+    let score = command(root)
+        .args(["scorecard", "--task-type", "implement", "--json"])
+        .output()
+        .unwrap();
+    let score: Value = serde_json::from_slice(&score.stdout).unwrap();
+    assert_eq!(score["cells"][0]["sample_count"], 1);
+    assert_eq!(score["cells"][0]["verification_failure_count"], 1);
+    assert_eq!(score["cells"][0]["failure_rate"], 0.0);
+}
+
+#[test]
+fn cancelled_hook_sequence_does_not_start_the_next_hook() {
+    let temp = implementation_fixture();
+    let root = temp.path();
+    hook_config(
+        root,
+        json!({"pre_delegate_implement":[
+            {"cmd":["/bin/sh","-c","touch marker; kill -TERM \"$PPID\""],"required":false},
+            {"cmd":["/bin/sh","-c","touch second-hook-ran"],"required":true}
+        ]}),
+    );
+    let output = implement(root, &["--trust-hooks"]);
+    assert!(!output.status.success());
+    assert!(root.join("tree/marker").exists());
+    assert!(!root.join("tree/second-hook-ran").exists());
+    let state: Value =
+        serde_json::from_slice(&fs::read(root.join("summary.md.status.json")).unwrap()).unwrap();
+    assert_eq!(state["status"], "cancelled");
+    assert_eq!(state["model_calls"], 0);
+}
+
+#[test]
+fn cancelled_local_verification_is_excluded_from_scorecard_failures() {
+    use std::process::Stdio;
+    let temp = implementation_fixture();
+    let root = temp.path();
+    let child = implementation_command(root)
+        .args([
+            "--trust-hooks",
+            "--verify-cmd",
+            r#"["/bin/sh","-c","touch marker; sleep 30"]"#,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(|| root.join("tree/marker").exists());
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let state: Value =
+        serde_json::from_slice(&fs::read(root.join("summary.md.status.json")).unwrap()).unwrap();
+    assert_eq!(state["status"], "cancelled");
+    assert_eq!(state["verification"]["status"], "cancelled");
+    let score = command(root)
+        .args(["scorecard", "--task-type", "implement", "--json"])
+        .output()
+        .unwrap();
+    let score: Value = serde_json::from_slice(&score.stdout).unwrap();
+    assert_eq!(score["cells"][0]["sample_count"], 1);
+    assert_eq!(score["cells"][0]["verification_failure_count"], 0);
+    assert_eq!(score["cells"][0]["failure_rate"], 0.0);
+}
+
+#[test]
+fn cancelled_implementation_preflight_never_starts_vendor_implementation() {
+    use std::process::Stdio;
+    let temp = implementation_fixture();
+    let root = temp.path();
+    let vendor = root.join("codex");
+    fs::write(
+        &vendor,
+        r#"#!/bin/sh
+case "$*" in
+  *"只回复两个字：正常"*) touch "$FIXTURE_ROOT/probe-started"; sleep 30 ;;
+  *) touch "$FIXTURE_ROOT/implementation-started" ;;
+esac
+"#,
+    )
+    .unwrap();
+    let child = implementation_command(root)
+        .env("FIXTURE_ROOT", root)
+        .arg("--preflight")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(|| root.join("probe-started").exists());
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(!root.join("implementation-started").exists());
+    assert!(
+        fs::read_dir(root.join("state/probe"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    let status: Value =
+        serde_json::from_slice(&fs::read(root.join("summary.md.status.json")).unwrap()).unwrap();
+    assert_eq!(status["status"], "cancelled");
+    assert_eq!(status["preflight"]["status"], "cancelled");
+    assert_eq!(status["model_calls"], 0);
+    let artifacts = std::path::Path::new(status["preflight"]["artifacts"].as_str().unwrap());
+    let metadata: Value =
+        serde_json::from_slice(&fs::read(artifacts.join("metadata.json")).unwrap()).unwrap();
+    assert_eq!(metadata["status"], "cancelled");
 }

@@ -687,6 +687,18 @@ fn dissent_seat_gets_the_fixed_dissent_instruction_only() {
         "--dissent-seat",
         "glm-cli",
     ]));
+    failure(&f.run(&[
+        "review",
+        "--input",
+        &input,
+        "--text-ready",
+        "--no-quota",
+        "--dry-run",
+        "--dissent-seat",
+        "glm-cli",
+        "--exclude",
+        "glm-cli",
+    ]));
     // An excluded family cannot hold the dissent seat either.
     failure(&f.run(&[
         "review",

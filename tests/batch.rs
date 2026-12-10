@@ -4,8 +4,9 @@ use std::{
     path::Path,
     process::{Command, Output},
 };
-fn run(root: &Path, extra: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_multi-ai"))
+fn batch_command(root: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_multi-ai"));
+    command
         .env_clear()
         .env("HOME", root)
         .env("PATH", "/usr/bin:/bin")
@@ -20,10 +21,11 @@ fn run(root: &Path, extra: &[&str]) -> Output {
             "out",
             "--source-id",
             "fixture",
-        ])
-        .args(extra)
-        .output()
-        .unwrap()
+        ]);
+    command
+}
+fn run(root: &Path, extra: &[&str]) -> Output {
+    batch_command(root).args(extra).output().unwrap()
 }
 #[test]
 fn twenty_jobs_pool_limit_failure_isolation_and_resume() {
@@ -388,4 +390,165 @@ fn batch_writes_a_verdict_template_and_blank_rows_are_skipped_on_import() {
     let written: Value = serde_json::from_slice(&feedback.stdout).unwrap();
     assert_eq!(written["written"], 1);
     assert_eq!(written["events"][0]["batch_id"], "j1");
+}
+
+fn preflight_fixture() -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("config")).unwrap();
+    fs::write(root.join("prompt"), "fictional task").unwrap();
+    let script = root.join("fake.sh");
+    fs::write(
+        &script,
+        format!(
+            "echo called >> '{}'; printf 'fixture report'",
+            root.join("calls").display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("config/routes.json"),
+        json!([{
+            "id":"fixture","legacy_id":"fixture","pool":"fixture","family":"fixture",
+            "label":"fixture","agentic":true,"cost":"sub","rank":1,
+            "argv":["/bin/sh",script],"extract":"stdout","default_timeout":10
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("jobs.json"),
+        json!({"jobs":[{
+            "id":"a","prompt_file":"prompt","cwd":".","route":"fixture"
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    temp
+}
+
+#[test]
+fn preflight_skips_all_cached_jobs() {
+    let temp = preflight_fixture();
+    let root = temp.path();
+    let first = run(root, &[]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let restored = run(root, &["--resume", "--preflight"]);
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    let status: Value = serde_json::from_slice(&restored.stdout).unwrap();
+    assert_eq!(status["results"][0]["cached"], true);
+    assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "called\n");
+}
+
+#[test]
+fn preflight_never_precedes_invalid_job_output_validation() {
+    let temp = preflight_fixture();
+    let root = temp.path();
+    fs::create_dir(root.join("out")).unwrap();
+    std::os::unix::fs::symlink(root.join("prompt"), root.join("out/a.md")).unwrap();
+    let unsafe_path = run(root, &["--preflight"]);
+    assert!(!unsafe_path.status.success());
+    assert!(String::from_utf8_lossy(&unsafe_path.stderr).contains("managed job output"));
+    assert!(!root.join("calls").exists());
+}
+
+#[test]
+fn corrupt_resume_still_runs_the_probe_and_stable_background_is_sent_once() {
+    let temp = preflight_fixture();
+    let root = temp.path();
+    fs::write(root.join("background.md"), "Static text sent once").unwrap();
+    fs::write(
+        root.join("jobs.json"),
+        json!({"jobs":[{
+            "id":"a","prompt_file":"prompt","cwd":".","route":"fixture",
+            "background":["background.md","./background.md"]
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("fake.sh"),
+        format!(
+            "printf '%s\\n' \"$1\" >> '{}'; printf 'fixture report'",
+            root.join("observed").display()
+        ),
+    )
+    .unwrap();
+    let config_path = root.join("config/routes.json");
+    let mut routes: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    routes[0]["argv"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("{prompt}"));
+    fs::write(config_path, routes.to_string()).unwrap();
+    let first = run(root, &[]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let observed = fs::read_to_string(root.join("observed")).unwrap();
+    assert_eq!(observed.matches("Static text sent once").count(), 1);
+    assert!(observed.find("Static text").unwrap() < observed.find("fictional task").unwrap());
+
+    fs::write(root.join("out/a.md.cache.json"), "{broken").unwrap();
+    fs::remove_file(root.join("observed")).unwrap();
+    let next = run(root, &["--resume", "--preflight"]);
+    assert!(
+        next.status.success(),
+        "{}",
+        String::from_utf8_lossy(&next.stderr)
+    );
+    let observed = fs::read_to_string(root.join("observed")).unwrap();
+    assert_eq!(observed.matches("只回复两个字：正常").count(), 1);
+    assert_eq!(observed.matches("fictional task").count(), 1);
+}
+
+#[test]
+fn cancelling_preflight_never_starts_waiting_jobs() {
+    use std::{
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    let temp = preflight_fixture();
+    let root = temp.path();
+    let config_path = root.join("config/routes.json");
+    let mut routes: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    routes[0]["argv"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("{prompt}"));
+    fs::write(config_path, routes.to_string()).unwrap();
+    fs::write(root.join("fake.sh"),format!(
+        "if [ \"$1\" = '只回复两个字：正常' ]; then touch '{}'; sleep 30; else touch '{}'; fi; printf 'fixture report'",
+        root.join("probe-started").display(),root.join("job-started").display()
+    )).unwrap();
+    let mut child = batch_command(root)
+        .arg("--preflight")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while !root.join("probe-started").exists() {
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(started.elapsed() < Duration::from_secs(15));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let result = child.wait_with_output().unwrap();
+    assert!(!result.status.success());
+    let status: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(status["status"], "cancelled");
+    assert_eq!(status["results"][0]["status"], "cancelled");
+    assert!(!root.join("job-started").exists());
+    assert_eq!(fs::read_dir(root.join("state/probe")).unwrap().count(), 0);
 }

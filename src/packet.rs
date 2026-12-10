@@ -338,7 +338,7 @@ fn looks_like_credentials(bytes: &[u8]) -> bool {
         })
 }
 
-fn exclusion_reason(path: &Path) -> Option<&'static str> {
+pub(crate) fn exclusion_reason(path: &Path) -> Option<&'static str> {
     for component in path.components() {
         let name = component.as_os_str().to_string_lossy().to_ascii_lowercase();
         if matches!(
@@ -473,7 +473,7 @@ fn open_beneath(root: &Path, relative: &str) -> Result<File> {
     Ok(current)
 }
 
-fn read_beneath(root: &Path, relative: &str, max: usize) -> Result<Vec<u8>> {
+pub(crate) fn read_beneath(root: &Path, relative: &str, max: usize) -> Result<Vec<u8>> {
     let file = open_beneath(root, relative)?;
     if !file.metadata()?.is_file() {
         bail!("packet entry is not a regular file");

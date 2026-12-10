@@ -183,6 +183,17 @@ fn mask(text: &str, secrets: &[String]) -> String {
     }
     clean
 }
+pub(crate) fn redact_verification_tail(config: &Config, bytes: &[u8]) -> String {
+    let clean = mask(
+        &String::from_utf8_lossy(bytes),
+        &secret_values(Some(config), None),
+    );
+    let mut offset = clean.len().saturating_sub(2048);
+    while !clean.is_char_boundary(offset) {
+        offset += 1;
+    }
+    clean[offset..].to_owned()
+}
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
@@ -697,6 +708,7 @@ pub fn pick_seats_excluding_families(
 fn backups(
     config: &Config,
     used: &[Route],
+    allowed: &[String],
     exclude: &[String],
     families: &[String],
     agentic: bool,
@@ -707,7 +719,7 @@ fn backups(
     let mut all = pick_seats_excluding_families(
         config,
         config.routes.len(),
-        &[],
+        allowed,
         exclude,
         families,
         agentic,
@@ -1034,29 +1046,61 @@ fn numeric(args: &Args, key: &str, default: f64) -> Result<f64> {
 /// Assemble the outgoing prompt: in the host prompt, host-claim blocks are removed, decoy
 /// markers dropped and conclusions linted; attached materials are linted but sent verbatim.
 /// `lint_base=false` (verify findings) sends the base untouched.
-fn append_material(
+pub(crate) fn append_material(
     base_source: &str,
     base: String,
     lint_base: bool,
     args: &Args,
 ) -> Result<(String, crate::blind::Report)> {
     let mut report = crate::blind::Report::default();
-    let mut prompt = if lint_base {
+    let base = if lint_base {
         report.take(base_source, &base, true)?
     } else {
         base
     };
-    for file in args.all("input") {
-        let path = fs::canonicalize(&file).with_context(|| format!("读取材料 {file}"))?;
+    let resolve =
+        |file: String| fs::canonicalize(&file).with_context(|| format!("读取材料 {file}"));
+    let mut background = args
+        .all("background")
+        .into_iter()
+        .map(resolve)
+        .collect::<Result<Vec<_>>>()?;
+    background.sort();
+    background.dedup();
+    let stable_prefix = !background.is_empty()
+        || args.has("stable-prefix")
+        || args.has("with-consensus")
+        || args.has("since-run")
+        || args.get("format") == Some("brief");
+    let mut prompt = if stable_prefix {
+        String::new()
+    } else {
+        base.clone()
+    };
+    let background = background
+        .into_iter()
+        .map(|path| Ok((path.to_string_lossy().into_owned(), path)));
+    let input = args
+        .all("input")
+        .into_iter()
+        .map(|file| -> Result<_> { Ok((file.clone(), resolve(file)?)) });
+    for evidence in background.chain(input) {
+        let (source, path) = evidence?;
         let text = fs::read_to_string(&path)?;
         if text.trim().is_empty() {
             bail!("材料为空：{}", path.display());
         }
-        report.lint_only(&file, &text);
+        report.lint_only(&source, &text);
         prompt.push_str(&format!(
             "\n\n--- 附带材料：{} ---\n{text}",
             path.file_name().unwrap_or_default().to_string_lossy()
         ));
+    }
+    if stable_prefix && !base.trim().is_empty() {
+        if !prompt.is_empty() {
+            prompt.push_str("\n\n--- 本轮任务 ---\n");
+        }
+        prompt.push_str(&base);
     }
     if prompt.trim().is_empty() {
         bail!("提示词／材料为空");
@@ -1097,7 +1141,7 @@ impl Drop for RequestCleanup {
         let _ = fs::remove_file(&self.0);
     }
 }
-struct DirCleanup(PathBuf);
+pub(crate) struct DirCleanup(pub(crate) PathBuf);
 impl Drop for DirCleanup {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -1186,6 +1230,7 @@ pub(crate) async fn execute_cli_env(
         attempt,
         config,
         None::<fn(&str) -> Option<Value>>,
+        None,
     )
     .await
 }
@@ -1199,6 +1244,7 @@ pub(crate) async fn execute_cli_with_result(
     attempt: &Attempt,
     config: Option<&Config>,
     decode: Option<impl FnOnce(&str) -> Option<Value>>,
+    signals: Option<&mut crate::hooks::HostSignals>,
 ) -> Result<Value> {
     attempt.update(json!({"route":r.id,"inputBytes":prompt.len()}))?;
     let total = numeric(args, "timeout", r.default_timeout as f64)?;
@@ -1275,6 +1321,20 @@ pub(crate) async fn execute_cli_with_result(
     } else if let Some(config) = config {
         c.envs(config.environment());
     }
+    let mut owned_signals;
+    let signals = match signals {
+        Some(signals) => signals,
+        None => {
+            owned_signals = crate::hooks::HostSignals::subscribe()?;
+            &mut owned_signals
+        }
+    };
+    if signals.pending().await {
+        return Ok(
+            json!({"status":"cancelled","error":"cancelled before CLI launch","content":"",
+            "complete":false,"seconds":0.0,"model_calls":0}),
+        );
+    }
     let start = Instant::now();
     let mut child = c.spawn().with_context(|| format!("启动 {first}"))?;
     let pid = child.id().unwrap_or(0) as i32;
@@ -1308,12 +1368,11 @@ pub(crate) async fn execute_cli_with_result(
     let mut cause = None;
     let mut consumed = 0;
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut pipes = true;
     let status;
     loop {
         tokio::select! {
+            _=signals.recv()=>cause=Some("cancelled"),
             row=rx.recv(),if pipes=>match row{Some((channel,bytes))=>{
                 last=Instant::now();
                 if channel{out.extend_from_slice(&bytes);log_snapshot(attempt,"stdout.raw",&out,&secrets,false)?;cli_line_progress(r,attempt,&out,&mut consumed,false,&secrets)?;}
@@ -1336,7 +1395,6 @@ pub(crate) async fn execute_cli_with_result(
                 }
                 if !pipes&&let Some(done)=child.try_wait()?{status=done;break;}
             },
-            _=interrupt.recv()=>cause=Some("cancelled"),_ =terminate.recv()=>cause=Some("cancelled"),
         }
     }
     let drain = tokio::time::timeout(Duration::from_secs(2), async {
@@ -1493,6 +1551,18 @@ pub(crate) async fn run_one(
     ctx: &OutputContext,
     legacy: bool,
 ) -> Result<Value> {
+    run_one_with_signals(config, r, args, prompt, ctx, legacy, None).await
+}
+
+pub(crate) async fn run_one_with_signals(
+    config: &Config,
+    r: &Route,
+    args: &Args,
+    prompt: &str,
+    ctx: &OutputContext,
+    legacy: bool,
+    signals: Option<&mut crate::hooks::HostSignals>,
+) -> Result<Value> {
     let start = Instant::now();
     let attempt = ctx.attempt(&r.id)?;
     let mut result = json!({"provider":name(r,legacy),"route":r.id,"pool":r.pool,"family":r.family,"label":r.label,"status":"error","output":"","error":"","seconds":0.0,"artifacts":attempt.dir,"run_id":ctx.run_id,"attempt_id":attempt.id,"complete":false});
@@ -1515,7 +1585,7 @@ pub(crate) async fn run_one(
     {
         bail!("超时和输出预算必须为正数；idle-timeout可为0");
     }
-    let attached = !args.all("input").is_empty();
+    let attached = args.has("input") || args.has("background");
     if !r.agentic && args.has("cwd") && !(attached || args.has("text-ready")) {
         result["status"] = json!("missing_input");
         result["error"] =
@@ -1635,7 +1705,16 @@ pub(crate) async fn run_one(
     let response = if let Some(alias) = &r.api_alias {
         api::execute_alias(config, alias, &api_args, prompt, &attempt).await
     } else {
-        execute_cli_env(r, &execution_args, prompt, &attempt, Some(config)).await
+        execute_cli_with_result(
+            r,
+            &execution_args,
+            prompt,
+            &attempt,
+            Some(config),
+            None::<fn(&str) -> Option<Value>>,
+            signals,
+        )
+        .await
     };
     match response {
         Ok(v) => {
@@ -1933,6 +2012,10 @@ pub async fn command(config: &Config, command: &str, args: &Args, legacy: bool) 
 }
 
 async fn dispatch(config: &Config, args: &Args, legacy: bool) -> Result<i32> {
+    let handoff_enabled = crate::review_handoff::Handoff::enabled(args)?;
+    if handoff_enabled {
+        crate::review_handoff::Handoff::validate_directory(Path::new(args.get("outdir").unwrap()))?;
+    }
     let kind = args.get("kind").unwrap_or("review");
     let (defaults, def_agentic, def_no_metered) = match kind {
         "explore" => (1, true, true),
@@ -1941,10 +2024,19 @@ async fn dispatch(config: &Config, args: &Args, legacy: bool) -> Result<i32> {
         _ => bail!("kind必须为explore、review或verify"),
     };
     let only = args.all("only");
+    if args.has("only") && only.is_empty() {
+        bail!("review --only requires at least one route");
+    }
     let exclude = args.all("exclude");
-    for id in &only {
+    let fallback = args.all("fallback");
+    for id in only.iter().chain(&fallback) {
         route(config, id, legacy)?;
     }
+    let allowed_backups = if fallback.is_empty() {
+        &only
+    } else {
+        &fallback
+    };
     // Resolved before any quota collection or model call; an unknown author run fails here.
     let families = crate::family::resolve(config, args)?.list();
     let want = if args.has("seats") {
@@ -1978,6 +2070,14 @@ async fn dispatch(config: &Config, args: &Args, legacy: bool) -> Result<i32> {
     } else {
         Some(OutputContext::new(args, "dispatch", true)?)
     };
+    let handoff = if handoff_enabled {
+        Some(crate::review_handoff::Handoff::prepare(
+            ctx.as_ref().unwrap(),
+            args,
+        )?)
+    } else {
+        None
+    };
     let (prompt, blind) = read_prompt(args, 0)?;
     blind.check(args.has("strict-blind"))?;
     if let Some(c) = &ctx {
@@ -1988,7 +2088,8 @@ async fn dispatch(config: &Config, args: &Args, legacy: bool) -> Result<i32> {
     } else {
         prompt
     };
-    let repo_only = args.has("cwd") && args.all("input").is_empty() && !args.has("text-ready");
+    let repo_only =
+        args.has("cwd") && !args.has("input") && !args.has("background") && !args.has("text-ready");
     let agentic = args.has("agentic") || def_agentic || repo_only;
     let no_metered = args.has("no-metered") || def_no_metered;
     let quotas = if args.has("no-quota") {
@@ -2026,13 +2127,57 @@ async fn dispatch(config: &Config, args: &Args, legacy: bool) -> Result<i32> {
         }
         eprintln!("没有可用席位；查看multi-ai status。未冷却不代表已验证健康。");
         if let Some(c) = ctx {
+            let status =
+                json!({"status":"incomplete","targetSeats":want,"completedSeats":0,"results":[]});
+            c.save_status(status.clone())?;
+            let envelope = if let Some(handoff) = handoff {
+                Some(handoff.stage(
+                    &c,
+                    args,
+                    &status,
+                    &[],
+                    sha(prompt.as_bytes()),
+                    sha(dissent_prompt.as_bytes()),
+                )?)
+            } else {
+                None
+            };
             c.finish(1)?;
+            if let Some(envelope) = envelope {
+                if args.get("format") == Some("brief") {
+                    crate::review_handoff::print_brief(c.outdir.as_ref().unwrap(), &envelope)?;
+                } else {
+                    eprintln!(
+                        "交接：{}",
+                        c.outdir
+                            .as_ref()
+                            .unwrap()
+                            .join(s(&envelope, "generation"))
+                            .join("handoff.json")
+                            .display()
+                    );
+                }
+            }
         }
         return Ok(1);
     }
     let mut queue = VecDeque::from(backups(
-        config, &seats, &exclude, &families, agentic, no_metered, &quotas, legacy,
+        config,
+        &seats,
+        allowed_backups,
+        &exclude,
+        &families,
+        agentic,
+        no_metered,
+        &quotas,
+        legacy,
     ));
+    if handoff.is_some() {
+        crate::review_handoff::Handoff::validate_reports(
+            ctx.as_ref().unwrap(),
+            seats.iter().chain(&queue).map(|route| &route.legacy_id),
+        )?;
+    }
     eprintln!(
         "分发（{kind}，目标 {want} 席）：{}",
         seats
@@ -2119,7 +2264,9 @@ async fn dispatch(config: &Config, args: &Args, legacy: bool) -> Result<i32> {
             queue.clear();
         }
         if v["status"] == "ok" {
-            emit(&ctx, &v, &r)?;
+            if handoff.is_none() {
+                emit(&ctx, &v, &r)?;
+            }
             done.push(v.clone());
         } else {
             eprintln!(
@@ -2168,7 +2315,39 @@ async fn dispatch(config: &Config, args: &Args, legacy: bool) -> Result<i32> {
         ctx.save_status(json!({"status":"running","targetSeats":want,"completedSeats":done.len(),"results":results.iter().map(without_output).collect::<Vec<_>>()}))?;
     }
     let complete = done.len() >= want && !stopped;
-    ctx.save_status(json!({"status":if stopped{"cancelled"}else if complete{"complete"}else{"incomplete"},"targetSeats":want,"completedSeats":done.len(),"results":results.iter().map(without_output).collect::<Vec<_>>()}))?;
+    let mut status = json!({"status":if stopped{"cancelled"}else if complete{"complete"}else{"incomplete"},
+        "targetSeats":want,"completedSeats":done.len(),"results":results.iter().map(without_output).collect::<Vec<_>>()});
+    let result = if let Some(handoff) = handoff {
+        let envelope = handoff.stage(
+            &ctx,
+            args,
+            &status,
+            &results,
+            sha(prompt.as_bytes()),
+            sha(dissent_prompt.as_bytes()),
+        )?;
+        if complete {
+            ctx.publish_to(
+                &ctx.outdir.as_ref().unwrap().join("handoff.json"),
+                &serde_json::to_string_pretty(&envelope)?,
+            )?;
+            let mut projection_errors = Vec::new();
+            for row in &done {
+                let route = config.route(s(row, "route"), false)?;
+                if let Err(error) = emit(&ctx, row, &route) {
+                    eprintln!("兼容报告 {} 写入失败：{error:#}", route.id);
+                    projection_errors.push(json!({"route":route.id,"error":format!("{error:#}")}));
+                }
+            }
+            if !projection_errors.is_empty() {
+                status["compatibility_projection_errors"] = json!(projection_errors);
+            }
+        }
+        Some(envelope)
+    } else {
+        None
+    };
+    ctx.save_status(status)?;
     let families: HashSet<&str> = done
         .iter()
         .map(|v| s(v, "family"))
@@ -2193,6 +2372,19 @@ async fn dispatch(config: &Config, args: &Args, legacy: bool) -> Result<i32> {
     }
     let rc = if complete { 0 } else { 1 };
     ctx.finish(rc)?;
+    if let Some(envelope) = result {
+        let root = ctx.outdir.as_ref().unwrap();
+        if args.get("format") == Some("brief") {
+            crate::review_handoff::print_brief(root, &envelope)?;
+        } else {
+            eprintln!(
+                "交接：{}",
+                root.join(s(&envelope, "generation"))
+                    .join("handoff.json")
+                    .display()
+            );
+        }
+    }
     Ok(rc)
 }
 const VERIFY_TEMPLATE: &str = r#"你在做**对抗性验证**。下面是另一个模型对这个仓库出具的复核发现。

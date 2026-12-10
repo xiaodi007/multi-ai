@@ -230,6 +230,18 @@ async fn native_api_publication_resume_and_feedback_are_bound_to_full_report() {
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
     assert_ne!(first["run_id"], second["run_id"]);
     let wire = f.wires.lock().unwrap()[0].clone();
+    let material = wire["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        material.find("1 | const RETRY_COUNT").unwrap()
+            < material.find("User task and acceptance criteria:").unwrap()
+    );
     assert!(wire["messages"].to_string().contains("RETRY_COUNT"));
     assert!(
         wire["messages"]

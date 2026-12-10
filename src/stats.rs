@@ -18,6 +18,7 @@ struct Totals {
     in_progress: u64,
     failures: BTreeMap<String, u64>,
     boundary_warnings: u64,
+    verification_failures: u64,
     attributed_boundaries: u64,
     timings: Vec<f64>,
     input: u64,
@@ -159,6 +160,12 @@ pub(crate) fn execution_success(value: &Value) -> bool {
     }
     matches!(value["status"].as_str(), Some("ok" | "complete")) && value["complete"] != false
 }
+pub(crate) fn local_verification_failed(value: &Value) -> bool {
+    value["execution_status"] == "ok"
+        && value["verification"]["status"]
+            .as_str()
+            .is_some_and(|status| !matches!(status, "passed" | "cancelled"))
+}
 pub(crate) fn has_boundary_warnings(value: &Value) -> bool {
     value["boundary_warnings"]
         .as_object()
@@ -197,6 +204,7 @@ impl Totals {
             return;
         }
         self.calls += 1;
+        self.verification_failures += u64::from(local_verification_failed(value));
         self.boundary_warnings += u64::from(has_boundary_warnings(value));
         self.attributed_boundaries +=
             u64::from(value["attributed_boundary_count"].as_u64().unwrap_or(0) > 0);
@@ -234,7 +242,7 @@ impl Totals {
             "success_rate_pct":(self.calls > 0).then(|| self.successful as f64 * 100.0 / self.calls as f64),
             "median_ms":median,"p90_ms":p90,"timing_samples":n,
             "cached":self.cached,"skipped":self.skipped,"in_progress":self.in_progress,
-            "failures":self.failures,"boundary_warning_count":self.boundary_warnings,"attributed_boundary_count":self.attributed_boundaries,
+            "failures":self.failures,"verification_failure_count":self.verification_failures,"boundary_warning_count":self.boundary_warnings,"attributed_boundary_count":self.attributed_boundaries,
             "input_bytes":(self.input_samples > 0).then_some(self.input),"input_bytes_samples":self.input_samples,
             "output_bytes":(self.output_samples > 0).then_some(self.output),"output_bytes_samples":self.output_samples
         })

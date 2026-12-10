@@ -1,0 +1,797 @@
+use crate::{
+    args::Args,
+    consensus, packet,
+    runtime::{self, OutputContext},
+};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    fs,
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
+use uuid::Uuid;
+
+pub(crate) struct Handoff {
+    baseline: Option<Value>,
+    prior_fp: BTreeSet<String>,
+    cwd: Option<PathBuf>,
+    workspace: Option<Value>,
+}
+
+fn check_kind(path: &Path, directory: bool) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta)
+            if if directory {
+                meta.is_dir()
+            } else {
+                meta.is_file()
+            } =>
+        {
+            Ok(())
+        }
+        Ok(_) => bail!("invalid managed review path: {}", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("inspect {}", path.display())),
+    }
+}
+
+impl Handoff {
+    pub(crate) fn enabled(args: &Args) -> Result<bool> {
+        let brief = match args.get("format") {
+            None | Some("legacy") => false,
+            Some("brief") => true,
+            Some(_) => bail!("review --format must be legacy or brief"),
+        };
+        let enabled = brief || args.has("with-consensus") || args.has("since-run");
+        if args.has("prior-fp") && !args.has("since-run") {
+            bail!("--prior-fp requires --since-run RUN_ID");
+        }
+        if enabled && (!args.has("outdir") || args.has("dry-run")) {
+            bail!("review handoff requires --outdir and cannot be used with --dry-run");
+        }
+        Ok(enabled)
+    }
+
+    pub(crate) fn validate_directory(root: &Path) -> Result<()> {
+        check_kind(&root.join("runs"), true)?;
+        check_kind(&root.join("handoff.json"), false)
+    }
+
+    pub(crate) fn prepare(ctx: &OutputContext, args: &Args) -> Result<Self> {
+        let root = ctx
+            .outdir
+            .as_deref()
+            .context("review handoff requires --outdir")?;
+        Self::validate_directory(root)?;
+        let runs = root.join("runs");
+        fs::create_dir_all(&runs)
+            .with_context(|| format!("create review generations at {}", runs.display()))?;
+        let baseline = args
+            .get("since-run")
+            .map(|id| {
+                let id = Uuid::parse_str(id)
+                    .context("--since-run requires a full run UUID")?
+                    .to_string();
+                let generation = root.join("runs").join(&id);
+                check_kind(&generation, true)?;
+                let bytes = packet::read_beneath(&generation, "findings.json", 16 * 1024 * 1024)
+                    .context("read baseline findings in this review outdir")?;
+                let manifest: Value = serde_json::from_slice(&packet::read_beneath(
+                    &generation,
+                    "handoff.json",
+                    16 * 1024 * 1024,
+                )?)?;
+                if manifest["run_id"] != id
+                    || manifest["artifacts"]["findings.json"]["sha256"] != runtime::sha256(&bytes)
+                {
+                    bail!("baseline findings hash mismatch");
+                }
+                let value: Value = serde_json::from_slice(&bytes)?;
+                if value["schema_version"] != 1
+                    || value["run_id"] != id
+                    || value["status"] != "complete"
+                {
+                    bail!("--since-run requires a complete version 1 review generation");
+                }
+                Ok::<_, anyhow::Error>(value)
+            })
+            .transpose()?;
+        let prior_fp: BTreeSet<_> = args.all("prior-fp").into_iter().collect();
+        if let Some(baseline) = &baseline {
+            let rows = baseline["rows"]
+                .as_array()
+                .context("baseline has no findings array")?;
+            for id in &prior_fp {
+                if !rows.iter().any(|row| row["finding_id"] == id.as_str()) {
+                    bail!("--prior-fp {id} does not identify a baseline finding");
+                }
+            }
+        }
+        let cwd = args.get("cwd").map(fs::canonicalize).transpose()?;
+        let workspace = cwd.as_ref().and_then(|cwd| {
+            runtime::workspace_identity(cwd, args.get("source-id"), &ctx.excludes)
+                .ok()
+                .flatten()
+        });
+        Ok(Self {
+            baseline,
+            prior_fp,
+            cwd,
+            workspace,
+        })
+    }
+
+    pub(crate) fn validate_reports(
+        ctx: &OutputContext,
+        routes: impl Iterator<Item = impl AsRef<str>>,
+    ) -> Result<()> {
+        let root = ctx
+            .outdir
+            .as_deref()
+            .context("review handoff requires --outdir")?;
+        for name in routes {
+            check_kind(&root.join(format!("{}.md", name.as_ref())), false)?;
+            check_kind(
+                &root.join(".cache").join(format!("{}.json", name.as_ref())),
+                false,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stage(
+        self,
+        ctx: &OutputContext,
+        args: &Args,
+        status: &Value,
+        results: &[Value],
+        evidence_sha256: String,
+        dissent_sha256: String,
+    ) -> Result<Value> {
+        let root = ctx
+            .outdir
+            .as_ref()
+            .context("review handoff requires --outdir")?;
+        Self::validate_directory(root)?;
+        let run = &ctx.run_id;
+        let relative = PathBuf::from("runs").join(run);
+        let generation = root.join(&relative);
+        let complete = status["status"] == "complete";
+        let reports: Vec<_> = results.iter().filter(|row| row["status"] == "ok").collect();
+        let outcome = if complete {
+            "complete"
+        } else if reports.is_empty() {
+            "failed"
+        } else {
+            "partial"
+        };
+        let mut seats = Vec::new();
+        let mut bodies = Vec::new();
+        let mut artifacts = Vec::new();
+        let mut feedback =
+            String::from("id\taccepted\tfalse_positive\tuncertain\tevidence\tscreen_min\n");
+        for row in results {
+            let mut seat = json!({
+                "route": row["route"], "status": row["status"], "attempt_id": row["attempt_id"],
+                "cached": row["cached"] == true, "role": row["role"],
+                "evidence_sha256": if row["role"] == "dissent" { &dissent_sha256 } else { &evidence_sha256 },
+            });
+            if row["status"] == "ok" {
+                let provider = row["provider"]
+                    .as_str()
+                    .context("report provider missing")?;
+                let body = row["output"].as_str().context("review report missing")?;
+                let file = format!("reports/{provider}.md");
+                seat["report"] = json!(relative.join(&file));
+                seat["report_sha256"] = json!(runtime::sha256(body.as_bytes()));
+                feedback.push_str(&format!("{provider}\t\t\t\t\t\n"));
+                bodies.push((provider.to_owned(), body.to_owned()));
+                artifacts.push((file, body.to_owned()));
+                artifacts.push((format!("reports/{provider}.md.status.json"), serde_json::to_string_pretty(
+                    &json!({"run_id":run,"attempt_id":row["attempt_id"],"status":"ok","complete":true})
+                )?));
+            }
+            seats.push(seat);
+        }
+        let matching_workspace = self.cwd.as_ref().filter(|cwd| {
+            self.workspace.as_ref().is_some_and(|before| {
+                before["files_sha256"].is_string()
+                    && runtime::workspace_identity(cwd, args.get("source-id"), &ctx.excludes)
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        == Some(before)
+            })
+        });
+        let mut aligned = consensus::align_reports(&bodies, args, true)?;
+        let rows = aligned["rows"].as_array_mut().context("findings missing")?;
+        annotate_rows(rows, matching_workspace.map(PathBuf::as_path));
+        let reported_routes: BTreeSet<_> = reports
+            .iter()
+            .filter_map(|row| row["route"].as_str())
+            .collect();
+        let mut delta = Value::Null;
+        if let Some(baseline) = &self.baseline {
+            delta = compare_findings(rows, baseline, &self.prior_fp, complete);
+            delta["baseline_reported_routes"] = baseline["reported_routes"].clone();
+            delta["reported_routes_changed"] = baseline["reported_routes"]
+                .as_array()
+                .map(|previous| {
+                    previous
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<BTreeSet<_>>()
+                        != reported_routes
+                })
+                .into();
+            delta["workspace_match_changed"] = baseline["evidence"]["workspace_matched_at_handoff"]
+                .as_bool()
+                .map(|verified| verified != matching_workspace.is_some())
+                .into();
+        }
+        let evidence = json!({
+            "prompt_sha256": evidence_sha256, "dissent_prompt_sha256": dissent_sha256,
+            "workspace": self.workspace, "workspace_matched_at_handoff": matching_workspace.is_some(),
+        });
+        let findings = json!({
+            "schema_version": 1, "run_id": run, "status": outcome,
+            "evidence": evidence, "reported_routes":reported_routes,
+            "rows": aligned["rows"], "unaligned": aligned["unaligned"],
+            "delta": delta,
+        });
+        let mut top: Vec<_> = findings["rows"].as_array().unwrap().iter().collect();
+        top.sort_by_key(|row| row["ungrounded"] == true);
+        let mut envelope = json!({
+            "schema_version": 1, "run_id": run, "status": outcome, "dispatch_status": status["status"],
+            "target_seats": status["targetSeats"], "complete_seats": reports.len(),
+            "generation": relative, "findings": relative.join("findings.json"),
+            "disagreements": relative.join("disagreements.md"),
+            "feedback": relative.join("feedback.tsv"), "feedback_reports": relative.join("reports"),
+            "evidence": evidence, "seats": seats,
+            "top_findings": top.iter().take(8).copied().collect::<Vec<_>>(),
+            "omitted_findings": top.len().saturating_sub(8),
+        });
+        artifacts.push((
+            "dispatch.json".into(),
+            serde_json::to_string_pretty(status)?,
+        ));
+        artifacts.push((
+            "findings.json".into(),
+            serde_json::to_string_pretty(&findings)?,
+        ));
+        artifacts.push(("disagreements.md".into(), consensus::markdown(&aligned)));
+        artifacts.push(("feedback.tsv".into(), feedback));
+        let staged = root.join("runs").join(format!(".handoff-{run}"));
+        fs::DirBuilder::new().mode(0o700).create(&staged)?;
+        let write_result = (|| -> Result<()> {
+            let files: Vec<_> = artifacts
+                .iter()
+                .map(|(name, body)| (name.as_str(), body.as_str()))
+                .collect();
+            envelope["artifacts"] = runtime::write_generation(&staged, &files, |_| Ok(()))?;
+            runtime::atomic_json(&staged.join("handoff.json"), &envelope)?;
+            fs::rename(&staged, &generation)?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_dir_all(&staged);
+        }
+        write_result?;
+        Ok(envelope)
+    }
+}
+
+pub(crate) fn print_brief(root: &Path, envelope: &Value) -> Result<()> {
+    let location = root.join(
+        envelope["generation"]
+            .as_str()
+            .context("missing generation")?,
+    );
+    let brief = compact_brief(&location, envelope)?;
+    runtime::stdout_line(format_args!("{brief}"))
+}
+
+fn compact_brief(location: &Path, envelope: &Value) -> Result<String> {
+    let clip = |value: &Value, limit: usize| -> Option<String> {
+        Some(value.as_str()?.chars().take(limit).collect())
+    };
+    let mut findings: Vec<_> = envelope["top_findings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            json!({
+                "finding_id":row["finding_id"],"kind":clip(&row["kind"], 16),
+                "location":clip(&row["location"], 160), "summary":clip(&row["summary"], 240),
+                "ungrounded":row["ungrounded"],"delta_status":clip(&row["delta_status"], 24),
+            })
+        })
+        .collect();
+    let mut omitted = envelope["omitted_findings"].as_u64().unwrap_or_default();
+    let mut failures: Vec<_> = envelope["seats"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|seat| seat["status"] != "ok")
+        .map(|seat| json!({"route":seat["route"],"status":seat["status"]}))
+        .collect();
+    let mut omitted_failures = 0usize;
+    let mut brief = json!({
+        "schema_version": 1, "run_id": envelope["run_id"], "status": envelope["status"],
+        "dispatch_status":envelope["dispatch_status"],
+        "complete_seats": envelope["complete_seats"], "target_seats": envelope["target_seats"],
+        "handoff": location.join("handoff.json"),
+        "feedback": "feedback.tsv", "disagreements": "disagreements.md",
+    });
+    loop {
+        brief["top_findings"] = json!(findings);
+        brief["omitted_findings"] = json!(omitted);
+        brief["failed_seats"] = json!(failures);
+        brief["omitted_failed_seats"] = json!(omitted_failures);
+        let text = serde_json::to_string(&brief)?;
+        if text.len() < 4096 {
+            return Ok(text);
+        }
+        if failures.len() > 4 || findings.is_empty() {
+            if failures.pop().is_none() {
+                bail!("handoff path too long for brief output");
+            }
+            omitted_failures += 1;
+        } else {
+            findings.pop();
+            omitted += 1;
+        }
+    }
+}
+
+enum Source {
+    Text(String),
+    Missing,
+    Unavailable,
+}
+impl Source {
+    fn load(cwd: &Path, path: &str) -> Self {
+        if packet::exclusion_reason(Path::new(path)).is_some() {
+            return Self::Unavailable;
+        }
+        match packet::read_beneath(cwd, path, packet::MAX_FILE_BYTES) {
+            Ok(bytes) => String::from_utf8(bytes).map_or(Self::Unavailable, Self::Text),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Self::Missing
+            }
+            Err(_) => Self::Unavailable,
+        }
+    }
+}
+
+struct Location<'a> {
+    path: &'a str,
+    start: Option<usize>,
+    end: Option<usize>,
+}
+
+impl<'a> Location<'a> {
+    fn from_row(row: &'a Value) -> Self {
+        let location = row["location"].as_str().unwrap_or_default();
+        let Some((path, line)) = location.rsplit_once(':') else {
+            return Self {
+                path: location,
+                start: None,
+                end: None,
+            };
+        };
+        let (first, last) = line.split_once(['-', '–']).unwrap_or((line, line));
+        let start = first.trim_start_matches('L').parse().unwrap_or(0);
+        let end = row["end_line"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or_else(|| last.trim_start_matches('L').parse().unwrap_or(0));
+        Self {
+            path,
+            start: Some(start),
+            end: Some(end),
+        }
+    }
+}
+
+fn annotate_rows(rows: &mut [Value], cwd: Option<&Path>) {
+    let mut last: Option<(String, Source)> = None;
+    for row in rows {
+        let Location { path, start, end } = Location::from_row(row);
+        let (anchor, grounded) = if let Some(cwd) = cwd {
+            if last.as_ref().is_none_or(|(previous, _)| previous != path) {
+                last = Some((path.to_owned(), Source::load(cwd, path)));
+            }
+            match &last.as_ref().unwrap().1 {
+                Source::Text(text) => match (start, end) {
+                    (Some(start), Some(end))
+                        if start > 0 && end >= start && end <= text.lines().count() =>
+                    {
+                        let span = text
+                            .lines()
+                            .skip(start - 1)
+                            .take(end - start + 1)
+                            .map(str::trim)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        (Some(runtime::sha256(span.as_bytes())), Some(true))
+                    }
+                    (None, None) => (None, Some(true)),
+                    _ => (None, Some(false)),
+                },
+                Source::Missing => (None, Some(false)),
+                Source::Unavailable => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        let summary = row["summary"].as_str().unwrap_or_default();
+        // IDs address a row in a particular inventory, not the matching policy.
+        let id = runtime::sha256(format!("{}\0{summary}", row["location"]).as_bytes());
+        let path = json!(path);
+        row["finding_id"] = json!(&id[..24]);
+        row["ungrounded"] = json!(grounded.map(|valid| !valid));
+        row["path"] = path;
+        row["start_line"] = json!(start);
+        row["source_span_sha256"] = json!(anchor);
+        row["match_basis"] = json!(if row["source_span_sha256"].is_string() {
+            "source_line_and_summary"
+        } else {
+            "location_and_summary"
+        });
+    }
+}
+
+struct Candidate<'a> {
+    row: &'a Value,
+    location: Location<'a>,
+    terms: BTreeSet<String>,
+}
+static SUMMARY_TERMS: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?P<han>\p{Han}+)|(?P<word>[\p{L}\p{N}--\p{Han}]+)").unwrap()
+});
+
+fn different_source_spans(current: &Value, previous: &Value) -> bool {
+    matches!(
+        (current["source_span_sha256"].as_str(), previous["source_span_sha256"].as_str()),
+        (Some(a), Some(b)) if a != b
+    )
+}
+
+impl<'a> Candidate<'a> {
+    fn new(row: &'a Value) -> Self {
+        let text =
+            crate::canary::LOCATIONS.replace_all(row["summary"].as_str().unwrap_or_default(), "");
+        let mut terms = BTreeSet::new();
+        for token in SUMMARY_TERMS.captures_iter(&text) {
+            if let Some(han) = token.name("han") {
+                let chars = han.as_str().chars();
+                terms.extend(
+                    chars
+                        .clone()
+                        .zip(chars.skip(1))
+                        .map(|(a, b)| String::from_iter([a, b])),
+                );
+            } else if let Some(word) = token.name("word") {
+                let word = word.as_str().to_lowercase();
+                if word.chars().count() > 1
+                    && !matches!(
+                        word.as_str(),
+                        "confirmed" | "refuted" | "unclear" | "the" | "is" | "at" | "in"
+                    )
+                {
+                    terms.insert(word);
+                }
+            }
+        }
+        Self {
+            row,
+            location: Location::from_row(row),
+            terms,
+        }
+    }
+
+    fn strength(&self, old: &Self) -> u8 {
+        if self.location.path != old.location.path || self.location.path.is_empty() {
+            return 0;
+        }
+        let anchor = self.row["source_span_sha256"].as_str();
+        let old_anchor = old.row["source_span_sha256"].as_str();
+        let shared = self.terms.intersection(&old.terms).count();
+        let similar = (!self.terms.is_empty() && self.terms == old.terms)
+            || (shared >= 2 && shared * 3 >= self.terms.len() + old.terms.len() - shared);
+        let changed_anchor = different_source_spans(self.row, old.row);
+        if anchor.is_some()
+            && anchor == old_anchor
+            && (self.location.start == old.location.start || similar)
+        {
+            return 3;
+        }
+        match (self.location.start, old.location.start) {
+            (Some(a), Some(b)) if a > 0 && b > 0 && a.abs_diff(b) <= 3 && similar => 2,
+            (Some(a), Some(b)) if a > 0 && a == b && !changed_anchor => 1,
+            (None, None) if similar => 2,
+            _ => 0,
+        }
+    }
+}
+
+// A weaker suggestion is useful only when it is the unique best candidate on both sides.
+fn unique_best(scores: impl Iterator<Item = (usize, u8)>) -> Option<(usize, u8)> {
+    let mut best = None;
+    let mut tied = false;
+    for (index, score) in scores.filter(|(_, score)| *score > 0) {
+        match best {
+            Some((_, previous)) if score < previous => {}
+            Some((_, previous)) if score == previous => tied = true,
+            _ => {
+                best = Some((index, score));
+                tied = false;
+            }
+        }
+    }
+    best.filter(|_| !tied)
+}
+
+fn compare_findings(
+    rows: &mut [Value],
+    baseline: &Value,
+    prior_fp: &BTreeSet<String>,
+    complete: bool,
+) -> Value {
+    let previous: Vec<_> = baseline["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(Candidate::new)
+        .collect();
+    let mut possible = BTreeSet::new();
+    let matches = {
+        let current: Vec<_> = rows.iter().map(Candidate::new).collect();
+        current
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                let (old_index, strength) =
+                    unique_best(previous.iter().enumerate().map(|(i, old)| {
+                        let strength = row.strength(old);
+                        if strength > 0 {
+                            possible.insert(i);
+                        }
+                        (i, strength)
+                    }))?;
+                let old = &previous[old_index];
+                let (back, _) = unique_best(
+                    current
+                        .iter()
+                        .enumerate()
+                        .map(|(i, other)| (i, other.strength(old))),
+                )?;
+                (index == back).then_some((index, old_index, strength))
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut repeated = BTreeSet::new();
+    for (index, old_index, strength) in matches {
+        repeated.insert(old_index);
+        let old_id = &previous[old_index].row["finding_id"];
+        rows[index]["matched_baseline_id"] = old_id.clone();
+        rows[index]["match_strength"] = json!(match strength {
+            3 => "source_span",
+            2 => "nearby_terms",
+            _ => "exact_location",
+        });
+        rows[index]["delta_status"] = json!(if strength == 1 {
+            "同位置有基线发现，待核对"
+        } else if old_id.as_str().is_some_and(|id| prior_fp.contains(id)) {
+            if different_source_spans(&rows[index], previous[old_index].row) {
+                "源码片段已改动，历史误报需重新核对"
+            } else {
+                "曾判误报，待核对"
+            }
+        } else {
+            "本轮再次报告"
+        });
+    }
+    let mut unreported = Vec::new();
+    let mut ambiguous = Vec::new();
+    if complete {
+        for (index, old) in previous
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !repeated.contains(i))
+        {
+            let row = old.row;
+            let mut entry = json!({"finding_id":row["finding_id"],"location":row["location"],"summary":row["summary"]});
+            if possible.contains(&index) {
+                entry["status"] = json!("存在多个可能对应的发现，待核对");
+                ambiguous.push(entry);
+            } else {
+                entry["status"] = json!("本轮未重报（需区分已修与漏报）");
+                unreported.push(entry);
+            }
+        }
+    }
+    json!({"baseline_run":baseline["run_id"],"baseline_evidence":baseline["evidence"],
+        "complete":complete,"unreported":unreported,"ambiguous":ambiguous})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguish_invalid_locations_from_unchecked_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("a.rs"), "line one\nline two\n").unwrap();
+        fs::write(
+            temp.path().join("big.rs"),
+            vec![b'a'; packet::MAX_FILE_BYTES + 1],
+        )
+        .unwrap();
+        let mut rows = [
+            json!({"location":"a.rs:2"}),
+            json!({"location":"a.rs:3"}),
+            json!({"location":"a.rs:1","end_line":3}),
+            json!({"location":"missing.rs:1"}),
+            json!({"location":"big.rs:1"}),
+            json!({"location":"../outside.rs:1"}),
+        ];
+        annotate_rows(&mut rows, Some(temp.path()));
+        assert_eq!(rows[0]["ungrounded"], false);
+        assert_eq!(rows[1]["ungrounded"], true);
+        assert_eq!(rows[2]["ungrounded"], true);
+        assert_eq!(rows[3]["ungrounded"], true);
+        assert_eq!(rows[4]["ungrounded"], Value::Null);
+        assert_eq!(rows[5]["ungrounded"], Value::Null);
+    }
+
+    #[test]
+    fn file_scope_ranges_and_long_brief_rows_keep_their_meaning() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("a.rs"), "one\ntwo\nthree\n").unwrap();
+        let report = consensus::align_reports(
+            &[("stub".into(), "## CONFIRMED `a.rs` whole file\n".into())],
+            &Args::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(report["rows"][0]["location"], "a.rs");
+        let mut rows = [
+            report["rows"][0].clone(),
+            json!({"location":"a.rs:1-3","summary":"发现".repeat(2500)}),
+            json!({"location":"a.rs:1-999","summary":"range invalid"}),
+            json!({"location":"missing.rs","summary":"file missing"}),
+        ];
+        annotate_rows(&mut rows, Some(temp.path()));
+        assert_eq!(rows[0]["ungrounded"], false);
+        assert_eq!(rows[1]["ungrounded"], false);
+        assert_eq!(rows[2]["ungrounded"], true);
+        assert_eq!(rows[3]["ungrounded"], true);
+        rows.swap(0, 1);
+        let brief = compact_brief(
+            temp.path(),
+            &json!({"top_findings":rows,
+            "dispatch_status":"incomplete","seats":[{"route":"stub","status":"quota"}]}),
+        )
+        .unwrap();
+        assert!(brief.len() < 4096);
+        let brief: Value = serde_json::from_str(&brief).unwrap();
+        assert_eq!(brief["top_findings"].as_array().unwrap().len(), 4);
+        assert_eq!(brief["failed_seats"][0]["status"], "quota");
+    }
+
+    #[test]
+    fn ambiguous_candidates_do_not_inherit_a_baseline_verdict() {
+        let baseline = json!({"rows":[
+            {"finding_id":"prior","location":"a.rs:5","summary":"session lock lost during transaction"}
+        ]});
+        let mut rows = [
+            json!({"location":"a.rs:4","summary":"session lock lost during update"}),
+            json!({"location":"a.rs:6","summary":"session lock lost during append"}),
+        ];
+        let delta = compare_findings(
+            &mut rows,
+            &baseline,
+            &BTreeSet::from(["prior".to_owned()]),
+            true,
+        );
+        assert!(rows.iter().all(|row| row["delta_status"].is_null()));
+        assert_eq!(delta["ambiguous"][0]["finding_id"], "prior");
+        assert_eq!(delta["unreported"], json!([]));
+    }
+
+    #[test]
+    fn changed_code_at_the_same_location_does_not_inherit_prior_verdict() {
+        let baseline = json!({"rows":[{"finding_id":"old","location":"a.rs:42",
+            "source_span_sha256":"old-hash","summary":"缺少输入长度校验"}]});
+        let mut rows = [
+            json!({"location":"a.rs:42","source_span_sha256":"new-hash","summary":"竞争窗口重复写入"}),
+        ];
+        let delta = compare_findings(
+            &mut rows,
+            &baseline,
+            &BTreeSet::from(["old".to_owned()]),
+            true,
+        );
+        assert!(rows[0]["match_strength"].is_null());
+        assert!(rows[0]["delta_status"].is_null());
+        assert_eq!(delta["unreported"][0]["finding_id"], "old");
+    }
+
+    #[test]
+    fn nearby_match_discloses_source_change_before_referencing_prior_verdict() {
+        let baseline = json!({"rows":[{
+            "finding_id":"old","location":"a.rs:42","source_span_sha256":"old-hash",
+            "summary":"未校验输入长度导致越界"
+        }]});
+        let mut rows = [json!({
+            "location":"a.rs:44","source_span_sha256":"new-hash","summary":"未检查输入长度导致越界"
+        })];
+        compare_findings(
+            &mut rows,
+            &baseline,
+            &BTreeSet::from(["old".to_owned()]),
+            true,
+        );
+        assert_eq!(rows[0]["match_strength"], "nearby_terms");
+        assert_eq!(rows[0]["matched_baseline_id"], "old");
+        assert_eq!(
+            rows[0]["delta_status"],
+            "源码片段已改动，历史误报需重新核对"
+        );
+    }
+
+    #[test]
+    fn chinese_summaries_match_without_spaces_across_file_and_moved_line_references() {
+        let baseline = json!({"rows":[
+            {"finding_id":"file","location":"src/file.rs","summary":"未校验空指针导致崩溃"},
+            {"finding_id":"line","location":"src/line.rs:42","source_span_sha256":"same-span","summary":"未校验空指针导致崩溃"},
+            {"finding_id":"nearby","location":"src/nearby.rs:42","summary":"未校验空指针导致崩溃"}
+        ]});
+        let mut rows = [
+            json!({"location":"src/file.rs","summary":"未校验空指针导致崩溃"}),
+            json!({"location":"src/line.rs:44","source_span_sha256":"same-span","summary":"未检查空指针导致崩溃"}),
+            json!({"location":"src/nearby.rs:44","summary":"未检查空指针导致崩溃"}),
+        ];
+        compare_findings(
+            &mut rows,
+            &baseline,
+            &BTreeSet::from(["file".to_owned()]),
+            true,
+        );
+        assert_eq!(rows[0]["match_strength"], "nearby_terms");
+        assert_eq!(rows[0]["delta_status"], "曾判误报，待核对");
+        assert_eq!(rows[1]["match_strength"], "source_span");
+        assert_eq!(rows[2]["match_strength"], "nearby_terms");
+    }
+
+    #[test]
+    fn code_and_version_tokens_are_not_file_references() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("src")).unwrap();
+        fs::write(temp.path().join("src/a.rs"), "fixture").unwrap();
+        fs::create_dir(temp.path().join("docker")).unwrap();
+        fs::write(temp.path().join("docker/Dockerfile"), "fixture").unwrap();
+        let report = consensus::align_reports(&[
+            ("first".into(),"## CONFIRMED `ctx.save_status` and `v0.2` and `obj.run()` skip check\n\n## CONFIRMED `stdout/stderr` and `application/json` issue\n\n## CONFIRMED `./src/a.rs` missing guard\n\n## CONFIRMED `docker/Dockerfile` issue\n".into()),
+            ("second".into(),"## CONFIRMED `src\\a.rs` guard absent\n".into()),
+        ], &Args::default(),true).unwrap();
+        let mut rows = report["rows"].as_array().unwrap().clone();
+        assert_eq!(report["unaligned"].as_array().unwrap().len(), 2);
+        assert_eq!(rows.len(), 2);
+        annotate_rows(&mut rows, Some(temp.path()));
+        assert_eq!(rows[0]["location"], "docker/Dockerfile");
+        assert_eq!(rows[0]["ungrounded"], false);
+        assert_eq!(rows[1]["location"], "src/a.rs");
+        assert_eq!(rows[1]["seats"], json!(["first", "second"]));
+        assert_eq!(rows[1]["ungrounded"], false);
+    }
+}

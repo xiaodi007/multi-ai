@@ -329,12 +329,12 @@ fn batch_fallback_pool_wait_uses_started_tasks_remaining_budget() {
     let f = Fixture::new(&[
         (
             "primary",
-            "echo call > primary-calls\necho 'quota exhausted' >&2\nexit 1\n",
-            10,
+            "echo call > primary-calls\nwhile [ ! -s backup-calls ]; do sleep 0.02; done\necho 'quota exhausted' >&2\nexit 1\n",
+            3,
         ),
         (
             "backup",
-            "echo call >> backup-calls\nsleep 10\nprintf complete\n",
+            "echo call >> backup-calls\nwhile ! grep -q '\"status\": \"timeout\"' out/waiting.md.status.json 2>/dev/null; do sleep 0.02; done\nprintf complete\n",
             10,
         ),
     ]);
@@ -352,15 +352,7 @@ fn batch_fallback_pool_wait_uses_started_tasks_remaining_budget() {
     .unwrap();
     let result = f
         .cmd()
-        .args([
-            "batch",
-            "--jobs",
-            "jobs.json",
-            "--outdir",
-            "out",
-            "--timeout",
-            "3",
-        ])
+        .args(["batch", "--jobs", "jobs.json", "--outdir", "out"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -386,6 +378,10 @@ fn batch_fallback_pool_wait_uses_started_tasks_remaining_budget() {
     .unwrap();
     assert_eq!(waiting["status"], "timeout");
     assert_eq!(waiting["model_calls"], 0);
+    let occupant: Value =
+        serde_json::from_slice(&fs::read(f.root.path().join("out/occupy.md.status.json")).unwrap())
+            .unwrap();
+    assert_eq!(occupant["status"], "ok");
 }
 
 #[test]

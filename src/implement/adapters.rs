@@ -153,11 +153,11 @@ impl Adapter {
     pub async fn run(
         &self,
         config: &Config,
-        route: &Route,
-        executable: &Path,
+        (route, executable): (&Route, &Path),
         args: &Args,
         prompt: &str,
         attempt: &Attempt,
+        signals: Option<&mut crate::hooks::HostSignals>,
     ) -> Result<(Result<Value>, Evidence)> {
         let cwd = Path::new(args.get("cwd").context("implementation requires --cwd")?);
         let controlled = (self.launch)(route, executable, cwd, args)?;
@@ -168,19 +168,16 @@ impl Adapter {
             events = Some(parsed);
             result
         };
-        let response = if self.structured_result {
-            review::execute_cli_with_result(
-                &controlled,
-                args,
-                prompt,
-                attempt,
-                Some(config),
-                Some(decode),
-            )
-            .await
-        } else {
-            review::execute_cli_env(&controlled, args, prompt, attempt, Some(config)).await
-        };
+        let response = review::execute_cli_with_result(
+            &controlled,
+            args,
+            prompt,
+            attempt,
+            Some(config),
+            self.structured_result.then_some(decode),
+            signals,
+        )
+        .await;
         let events = events.unwrap_or_else(|| {
             let stdout = fs::read_to_string(attempt.dir.join("stdout.raw")).unwrap_or_default();
             (self.inspect)(route, &stdout, cwd)
@@ -195,17 +192,38 @@ impl Adapter {
         executable: &Path,
         args: &Args,
         ctx: &OutputContext,
+        signals: &mut crate::hooks::HostSignals,
     ) -> Result<Option<Value>> {
         let prompt = crate::batch::PREFLIGHT_PROMPT;
         if !self.structured_result {
             let cwd = Path::new(args.get("cwd").context("preflight requires --cwd")?);
             let controlled = (self.launch)(route, executable, cwd, args)?;
-            let result = review::run_one(config, &controlled, args, prompt, ctx, false).await?;
+            let mut result = review::run_one_with_signals(
+                config,
+                &controlled,
+                args,
+                prompt,
+                ctx,
+                false,
+                Some(signals),
+            )
+            .await?;
+            if result["status"] == "cancelled" {
+                result["preflight"] = json!(true);
+                return Ok(Some(review::without_output(&result)));
+            }
             return Ok(crate::batch::preflight_failure(&result));
         }
         let attempt = ctx.attempt(&route.id)?;
         let (response, evidence) = self
-            .run(config, route, executable, args, prompt, &attempt)
+            .run(
+                config,
+                (route, executable),
+                args,
+                prompt,
+                &attempt,
+                Some(signals),
+            )
             .await?;
         let mut result = match response {
             Ok(value) => value,

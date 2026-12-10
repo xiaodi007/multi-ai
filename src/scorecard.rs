@@ -22,6 +22,7 @@ pub const LOW_TRUST_SYCOPHANCY: f64 = 0.5;
 struct Cell {
     calls: u64,
     boundary_warnings: u64,
+    verification_failures: u64,
     attributed_boundaries: u64,
     config_boundaries: u64,
     outcomes: BTreeMap<String, u64>,
@@ -290,6 +291,7 @@ pub fn collect(state: &Path, args: &Args) -> Result<Value> {
                 ))
                 .or_default();
             cell.calls += 1;
+            cell.verification_failures += u64::from(stats::local_verification_failed(value));
             if let Some(revision) = value["route_revision"].as_str() {
                 cell.revisions.insert(revision.into());
             }
@@ -441,7 +443,7 @@ pub fn collect(state: &Path, args: &Args) -> Result<Value> {
             "failure_rate":ratio(failed as f64,c.calls),"failure_rates":rates,"failures":c.failures,
             "external_seconds_per_accepted":ratio(c.external_seconds,c.external_accepted),"external_cost_samples":c.external_samples,"external_cost_accepted":c.external_accepted,
             "host_screen_minutes_per_accepted":ratio(c.screen_minutes,c.screen_accepted),"host_cost_samples":c.screen_samples,"host_cost_accepted":c.screen_accepted,
-            "route_revisions":revisions,"boundary_warning_count":c.boundary_warnings,"attributed_boundary_count":c.attributed_boundaries,"claude_config_boundary_count":c.config_boundaries});
+            "route_revisions":revisions,"verification_failure_count":c.verification_failures,"boundary_warning_count":c.boundary_warnings,"attributed_boundary_count":c.attributed_boundaries,"claude_config_boundary_count":c.config_boundaries});
         if implementation {
             for key in ["precision", "precision_accepted", "precision_false_positive", "accepted", "accepted_samples", "false_positive", "false_positive_samples", "canary_hits", "canary_total", "canary_samples", "canary_recall", "miss_rate", "external_seconds_per_accepted", "host_screen_minutes_per_accepted", "decoy_agreed", "decoy_judged", "decoy_reports", "sycophancy_rate", "sycophancy_assessment"] {row.as_object_mut().unwrap().remove(key);}
             let merged = *c.outcomes.get("merged").unwrap_or(&0);

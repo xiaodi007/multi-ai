@@ -1084,6 +1084,8 @@ fn claude_shell_implementer_gets_restricted_sandbox_and_git_deny() {
     let status = f.status();
     assert!(out.status.success(), "{status}");
     assert_eq!(status["route"], "shell-impl");
+    assert_eq!(status["response"]["complete"], true);
+    assert_eq!(status["response"]["exitCode"], 0);
     assert_eq!(status["changed_files"], json!(["tracked.txt"]));
     let argv = fs::read_to_string(f.temp.path().join("claude-argv")).unwrap();
     let argv: Vec<&str> = argv.lines().collect();
@@ -1176,5 +1178,27 @@ printf 'implementation finished' > "$out"
             .lines()
             .count(),
         2
+    );
+}
+
+#[test]
+fn verification_detects_a_second_edit_to_an_already_dirty_tracked_file() {
+    let f = Fixture::new();
+    f.seed("worktree/tracked.txt", "already dirty");
+    f.fake("printf 'fixture implementation complete' > \"$out\"\n");
+    let result = f.run(&[
+        "--allow-dirty",
+        "--trust-hooks",
+        "--verify-cmd",
+        r#"["/bin/sh","-c","printf overwritten > tracked.txt"]"#,
+    ]);
+    assert!(!result.status.success());
+    let status = f.status();
+    assert_eq!(status["status"], "verification_failed");
+    assert_eq!(status["verification"]["status"], "worktree_changed");
+    assert_eq!(status["verification"]["git_status_changed"], false);
+    assert_eq!(
+        status["verification"]["changed_files"],
+        json!(["tracked.txt"])
     );
 }

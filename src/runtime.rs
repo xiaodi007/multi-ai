@@ -74,6 +74,25 @@ fn atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     result
 }
+pub(crate) fn write_generation(
+    dir: &Path,
+    artifacts: &[(&str, impl AsRef<str>)],
+    mut checkpoint: impl FnMut(usize) -> Result<()>,
+) -> Result<Value> {
+    let mut files = json!({});
+    for (index, (name, content)) in artifacts.iter().enumerate() {
+        let path = dir.join(name);
+        let content = content.as_ref();
+        atomic_text(&path, content)?;
+        let hash = sha256(content.as_bytes());
+        if sha256(&fs::read(&path)?) != hash {
+            bail!("generation hash mismatch");
+        }
+        files[*name] = json!({"sha256":hash});
+        checkpoint(index)?;
+    }
+    Ok(files)
+}
 pub fn normalize_path(path: &Path) -> Result<PathBuf> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -373,32 +392,14 @@ impl OutputContext {
     }
     /// A batch owns the whole directory lock before constructing any job outputs.
     pub fn job_output(&self, id: &str) -> Result<Self> {
-        if !safe_id(id) {
-            bail!("invalid job id: {id}");
-        }
         let root = self.outdir.as_ref().context("batch requires --outdir")?;
-        let output = root.join(format!("{id}.md"));
-        let status = root.join(format!("{id}.md.status.json"));
-        let paths = vec![
-            output.clone(),
-            status.clone(),
-            root.join(format!("{id}.md.cache.json")),
-            root.join(format!("{id}.md.partial")),
-        ];
-        for path in &paths {
-            if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink() || !m.is_file())
-            {
-                bail!(
-                    "managed job output must be a regular file: {}",
-                    path.display()
-                );
-            }
-        }
+        let paths = job_output_paths(root, id)?;
+        let [output, status, ..] = &paths;
         self.archive(&paths)?;
         let mut child = self.clone();
-        child.output = Some(output);
+        child.output = Some(output.clone());
         child.outdir = None;
-        child.status_path = Some(status);
+        child.status_path = Some(status.clone());
         Ok(child)
     }
     fn save_manifest(&self) -> Result<()> {
@@ -682,6 +683,30 @@ impl Attempt {
         self.event(status, json!({}))
     }
 }
+pub(crate) fn job_output_paths(root: &Path, id: &str) -> Result<[PathBuf; 4]> {
+    if !safe_id(id) {
+        bail!("invalid job id: {id}");
+    }
+    let paths = [
+        root.join(format!("{id}.md")),
+        root.join(format!("{id}.md.status.json")),
+        root.join(format!("{id}.md.cache.json")),
+        root.join(format!("{id}.md.partial")),
+    ];
+    for path in &paths {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => bail!(
+                "managed job output must be a regular file: {}",
+                path.display()
+            ),
+            Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
+        }
+    }
+    Ok(paths)
+}
+
 pub(crate) fn safe_id(id: &str) -> bool {
     !id.is_empty()
         && id != "."
