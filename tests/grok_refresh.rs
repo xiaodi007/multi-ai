@@ -14,7 +14,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-const GROK_VERSION: &str = "grok 1.0.77 (50ca579fa996) [stable]";
+const GROK_VERSION: &str = "grok 1.0.98 (11c359439e88) [stable]";
 const USER_CONFIG: &[u8] = b"[models]\ndefault = \"user-config-must-stay\"\n";
 
 fn auth_value(sequence: u64) -> Value {

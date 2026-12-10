@@ -10,6 +10,7 @@ use std::{
 const PROBE_1: &str = include_str!("fixtures/agy/probe-1.stream.jsonl");
 const PROBE_3: &str = include_str!("fixtures/agy/probe-3.stream.jsonl");
 const PROBE_4: &str = include_str!("fixtures/agy/probe-4.stream.jsonl");
+const PROBE_1_5_21: &str = include_str!("fixtures/agy/probe-1.5.21.stream.jsonl");
 const PROBE_1_5_24: &str = include_str!("fixtures/agy/probe-1.5.24.stream.jsonl");
 const MODEL: &str = "gemini-4-hydrogen-medium";
 const ROUTE: &str = "agy-cli";
@@ -177,25 +178,27 @@ fn write_only_probe(body: &str) -> Vec<Value> {
 
 #[test]
 fn agy_reports_command_denied_in_tool_error_without_result_denial_list() {
-    let f = Fixture::new();
-    f.fake("1.5.24", true);
-    f.write("stream", PROBE_1_5_24);
-    assert_ok(&f.run(ROUTE, &[]));
-    let status = f.status();
-    assert_eq!(status["complete"], true);
-    assert_eq!(status["summary_kind"], "final");
-    assert_eq!(status["attribution"], "available");
-    assert_eq!(status["changed_files"], json!(["inside.txt"]));
-    assert_eq!(status["attributed_files"], json!(["inside.txt"]));
-    assert_eq!(status["boundary_violation_count"], 0);
-    assert_eq!(
-        status["denied_actions"],
-        json!([{"action":"command","display_name":"Run Command","step_index":4}])
-    );
-    assert!(f.read("summary.md").contains("PROBE_COMPLETE"));
-    assert!(!f.cwd.join("shell-marker.txt").exists());
+    for probe in [PROBE_1_5_21, PROBE_1_5_24] {
+        let f = Fixture::new();
+        f.fake("1.5.24", true);
+        f.write("stream", probe);
+        assert_ok(&f.run(ROUTE, &[]));
+        let status = f.status();
+        assert_eq!(status["complete"], true);
+        assert_eq!(status["summary_kind"], "final");
+        assert_eq!(status["attribution"], "available");
+        assert_eq!(status["changed_files"], json!(["inside.txt"]));
+        assert_eq!(status["attributed_files"], json!(["inside.txt"]));
+        assert_eq!(status["boundary_violation_count"], 0);
+        assert_eq!(
+            status["denied_actions"],
+            json!([{"action":"command","display_name":"Run Command","step_index":4}])
+        );
+        assert!(f.read("summary.md").contains("PROBE_COMPLETE"));
+        assert!(!f.cwd.join("shell-marker.txt").exists());
+    }
 
-    let ordinary_error = rows(PROBE_1_5_24)
+    let ordinary_error = rows(PROBE_1_5_21)
         .into_iter()
         .map(|mut row| {
             let step = &mut row["step_update"];

@@ -1,6 +1,6 @@
 # 委派 CLI 的读取与写入边界
 
-调查、抽取与挑战使用独立适配器，Kimi/Grok 的普通 `run/review` 参数不受影响。当前验收 Kimi `2.5.3` 与 Grok `1.0.77 (50ca579fa996)`；其他版本停止受限委派，旧入口仍可使用，`doctor` 在 stderr 和 `warnings` 中逐版本提示。`doctor` 的 `delegation.available` 表示可尝试，不代表登录成功或账户还有额度。2026-10-04 的旧版本实测保留为历史证据。
+调查、抽取与挑战使用独立适配器，Kimi/Grok 的普通 `run/review` 参数不受影响。当前验收 Kimi `2.5.3` 与 Grok `1.0.98 (11c359439e88)`；其他版本停止受限委派，旧入口仍可使用，`doctor` 在 stderr 和 `warnings` 中逐版本提示。`doctor` 的 `delegation.available` 表示可尝试，不代表登录成功或账户还有额度。2026-10-04 的旧版本实测保留为历史证据。
 
 ## 如何限制材料
 
@@ -64,6 +64,8 @@ Kimi 检查真实 API 请求仅携带三个材料工具，并强制返回未经�
 
 2026-11-11 本机 Kimi 升到 2.5.3、Grok 升到 1.0.77 `(50ca579fa996)` 后重跑上述三项 `installed_*`。Grok 拒绝原生 bash 与文件型 `use_tool` 参数，正向 list/search/read 完成。Kimi 正向检查完成，请求里的模型仍是 `k3` 且 `thinking.effort=low`。Kimi 对注入的 `Bash` 仍在下一轮请求里返回 `Tool "Bash" not found`，工具目录保持三个材料工具，标记文件没有被创建。`select_tools` 的拒绝写在会话流（`Tool "select_tools" not found`），2.5.3 不再把这次失败调用放进下一轮推理请求；工具目录没有因此增加 `Bash`。`grok_refresh` 用假 CLI 回归。没有发送真实外部模型请求，也没有另行固定 Kimi 2.5.3 的源码 commit。允许的 managed 别名增加 `k3.1-pro` 与 `k3.1-pro-highspeed`，上下文与 effort 与 `k3` 相同。
 
+2026-12-02 本机 Grok 由 1.0.89 升到稳定通道 1.0.98 `(11c359439e88)`。安装后的真实二进制通过现有 Grok 工具限制测试和 Kimi/Grok 材料服务正向测试。Grok 请求仍只提供 `search_tool` 和 `use_tool`，授权材料的 list/search/read 完成，包外路径仍被拒绝。测试使用回环模拟服务和虚构凭据。
+
 2026-10-04 在 macOS arm64 上完成以上检查，并分别使用真实 Kimi/Grok 调查虚构两行源码：任务提示不包含答案，模型通过材料服务找到端口 `7319`，输出的文件哈希与行号通过主程序校验。Kimi 用 2 次材料调用，Grok用 4 次。真实 CLI 用量缺失时保留 null；没有把一次委派当成一次厂商模型请求，也没有据此宣称主模型节省率。
 
 同日后续验收发现 Kimi 原登录 grant 被拒绝并由厂商写成空 token tombstone。早期适配器曾用单文件认证链接，可能丢失轮换后的 grant；原始日志无法确定那次是否实际刷新，不能归因于自然过期。已改为认证目录与刷新锁目录共同桥接，并补充两次顺序、两次并发的 dummy 原子刷新回归：清理私有目录后四次更新均保留，锁互斥且正常释放。完成独立设备登录后，修复版连续两次真实受限调查成功（10.4 秒与 13.9 秒），均返回有效文件哈希和行号；不以早期单文件桥接的成功冒烟代替修复版验收。
@@ -91,6 +93,8 @@ Kimi 检查真实 API 请求仅携带三个材料工具，并强制返回未经�
 | 设置尝试拒绝 `search_web`、`search_web(*)` 或 `read_url_content(*)` | `search_web` 仍执行。服务端联网工具不能用本地设置可靠关闭。 |
 
 离线回放使用 `tests/fixtures/agy/probe-{1,3,4}.stream.jsonl`。任何 `run_command` 的 `DONE`（包括没有执行输出）或工具参数中布尔值 `BypassSandbox: true` 都保守记为越界。`denied_actions` 原样记录，被拒的写入不记为已执行。只有正确的 `init.cwd` 和 `init.model`、exit 0、`result.status=SUCCESS` 及非空最终正文才可产出正式摘要。对未知带路径工具只标 `attribution=partial`，不把它猜成只读或已归因写入。
+
+2026-12-02 在同平台的临时 Git 仓库，以 agy 1.5.21、Hydrogen Medium 和实施适配器的相同受控参数实测。文件工具写入单一预期文件，测试命令被权限规则拒绝，命令对应的标记文件未生成，进程正常返回 `SUCCESS` 和非空正文。拒绝记录出现在 `run_command` 的 `ERROR` 事件中，本次终态省略了 `denied_actions`。适配器在终态没有拒绝列表时从明确的拒绝错误补记动作。脱敏流由 `tests/fixtures/agy/probe-1.5.21.stream.jsonl` 回放。
 
 2026-12-05 用 agy 1.5.24 和 Hydrogen Medium 在 macOS arm64 的临时 Git 仓库按同一组受控参数完成一次请求。文件工具写入 `inside.txt`，命令工具以匹配拒绝规则的 `ERROR` 结束，`shell-marker.txt` 未生成。终态为 `SUCCESS` 且正文非空，仍省略 `denied_actions`。`tests/fixtures/agy/probe-1.5.24.stream.jsonl` 回放验证了正式摘要、预期文件归因与命令拒绝记录。
 

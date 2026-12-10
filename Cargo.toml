@@ -1,6 +1,6 @@
 [package]
 name = "multi-ai"
-version = "0.2.2"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.89"
 description = "Rust-native multi-model CLI: controlled, auditable cross-model review and delegation for coding agents"

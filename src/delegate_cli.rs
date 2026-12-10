@@ -23,7 +23,7 @@ use std::{
 use tokio::{io::AsyncReadExt, process::Command, sync::mpsc};
 
 pub(crate) const KIMI_VERSION: &str = "2.5.3";
-pub(crate) const GROK_VERSION: &str = "grok 1.0.77 (50ca579fa996)";
+pub(crate) const GROK_VERSION: &str = "grok 1.0.98 (11c359439e88)";
 const MAX_LOG_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug)]
