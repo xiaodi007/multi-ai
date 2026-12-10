@@ -204,6 +204,18 @@ multi-ai review --only kimi-k3-cli --fallback grok-cli --no-quota \
 部分成功或失败保留顶层上一份成功指针。brief 含当前派发状态、失败席位与分代相对文件名，
 可从 stdout 或 stderr 给出的分代路径读完整交接。退出码按席位完成度判断。
 
+`top_findings` 按可核查性和分歧排列，优先分歧，其次全席、多席和单席发现。相同层级内，
+显式判定标题优先。报告之间按通路名排列，同一报告内按原文出现顺序排列。显式发现标题及其正文在交接中作为一个范围，
+只有定位行的所有范围均归属于同一个已显示项、且该行无分歧时，才把它折叠为额外位置。
+完整 `handoff.json` 以 `extra_locations` 指向这些定位行，简版显示 `extra_locations_count`。
+`omitted_findings` 统计首屏未显示的定位发现组。`unaligned_count` 另计全部未定位项，
+`top_unaligned` 优先展示标题形式的摘要，至多 3 条。`omitted_unaligned` 统计未显示的条目。
+`read_full_recommended` 为真时，按 `read_full_reasons` 打开同代的 `findings` 或
+`reports`。零席时 `reports` 为 `null`，可读取 `findings` 和派发状态。
+缺席、失败、漏显定位项、出现未定位项，以及席位交付了正文但未提取出定位项，都触发此提示。
+使用 `--since-run` 时，`delta_unreported_count` 与 `delta_ambiguous_count` 任一非零也会触发。
+这些字段在字节预算压缩后仍保留。报告中无位置、无标记的自然语言结论可能未进入索引，合入结论仍需查原文。
+
 把本轮模板复制到可编辑位置，只填已经核验的行。下面的命令复用现有报告哈希校验：
 
 ```sh

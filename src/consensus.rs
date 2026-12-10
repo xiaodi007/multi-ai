@@ -20,9 +20,19 @@ struct Finding {
     end_line: Option<u64>,
     verdict: Option<bool>,
     summary: String,
+    scope_order: usize,
+    citation_order: usize,
+    titled: bool,
 }
 
-fn summary(scope: &str) -> String {
+pub(crate) struct RowSource {
+    pub scopes: BTreeSet<usize>,
+    pub first_seen: usize,
+    pub first_citation: usize,
+    pub titled: bool,
+}
+
+fn summary(scope: &str, limit: usize) -> String {
     let text = scope
         .lines()
         .map(str::trim)
@@ -30,7 +40,7 @@ fn summary(scope: &str) -> String {
         .unwrap_or("")
         .trim_matches('|')
         .trim();
-    text.chars().take(120).collect()
+    text.chars().take(limit).collect()
 }
 fn same_path(a: &str, b: &str) -> bool {
     a == b || a.ends_with(&format!("/{b}")) || b.ends_with(&format!("/{a}"))
@@ -135,7 +145,7 @@ pub fn command(args: &Args) -> Result<i32> {
             .to_owned();
         reports.push((seat, text));
     }
-    let report = align_reports(&reports, args, false)?;
+    let (report, _) = align_reports(&reports, args, false)?;
     let pending = report["pending_verification"].as_array().unwrap();
     if !pending.is_empty() {
         eprintln!(
@@ -158,19 +168,30 @@ pub fn command(args: &Args) -> Result<i32> {
 pub(crate) fn align_reports(
     reports: &[(String, String)],
     args: &Args,
-    file_references: bool,
-) -> Result<Value> {
+    handoff: bool,
+) -> Result<(Value, Vec<RowSource>)> {
     let mut findings = Vec::new();
     let mut unaligned = Vec::new();
     let mut seats = Vec::new();
+    let mut scope_order = 0;
     for (seat, text) in reports {
         let seat = seat.to_string();
         if seats.contains(&seat) {
             bail!("duplicate report name: {seat}");
         }
         seats.push(seat.clone());
-        for scope in canary::finding_scopes(text) {
-            let verdict = canary::positive(&scope);
+        for scope in canary::finding_scopes(text, handoff) {
+            scope_order += 1;
+            let heading = scope
+                .lines()
+                .next()
+                .filter(|_| handoff)
+                .and_then(canary::review_heading_label);
+            let verdict = match heading {
+                Some(label) => canary::review_heading_verdict(&scope, label),
+                None => canary::positive(&scope),
+            };
+            let summary = summary(&scope, if handoff { 200 } else { 120 });
             let mut located = false;
             let mut seen = BTreeSet::new();
             for capture in canary::LOCATIONS.captures_iter(&scope) {
@@ -197,10 +218,13 @@ pub(crate) fn align_reports(
                     line: Some(line),
                     end_line,
                     verdict,
-                    summary: summary(&scope),
+                    summary: summary.clone(),
+                    scope_order,
+                    citation_order: findings.len(),
+                    titled: heading.is_some(),
                 });
             }
-            if file_references && !located && verdict.is_some() {
+            if handoff && !located && (verdict.is_some() || heading.is_some()) {
                 // Backticks distinguish a deliberate file citation from ordinary prose.
                 for token in scope.split('`').skip(1).step_by(2) {
                     if let Some(path) = file_reference(token)
@@ -212,15 +236,18 @@ pub(crate) fn align_reports(
                             line: None,
                             end_line: None,
                             verdict,
-                            summary: summary(&scope),
+                            summary: summary.clone(),
+                            scope_order,
+                            citation_order: findings.len(),
+                            titled: heading.is_some(),
                         });
                         located = true;
                     }
                 }
             }
             // Unlocated prose without a verdict is narration, not a finding.
-            if !located && verdict.is_some() {
-                unaligned.push(json!({"seat":seat,"summary":summary(&scope)}));
+            if !located && (verdict.is_some() || heading.is_some()) {
+                unaligned.push(json!({"seat":seat,"summary":summary}));
             }
         }
     }
@@ -229,21 +256,26 @@ pub(crate) fn align_reports(
     let mut clusters: Vec<Vec<Finding>> = Vec::new();
     for finding in findings {
         match clusters.iter_mut().find(|c| {
-            c.iter().any(|f| {
-                same_path(&f.path, &finding.path)
-                    && match (f.line, finding.line) {
-                        (Some(a), Some(b)) => a.abs_diff(b) <= LINE_TOLERANCE,
-                        (None, None) => true,
-                        _ => false,
-                    }
-            })
+            let separate_heading = finding.titled
+                && c.iter().any(|f| {
+                    f.titled && f.seat == finding.seat && f.scope_order != finding.scope_order
+                });
+            !separate_heading
+                && c.iter().any(|f| {
+                    same_path(&f.path, &finding.path)
+                        && match (f.line, finding.line) {
+                            (Some(a), Some(b)) => a.abs_diff(b) <= LINE_TOLERANCE,
+                            (None, None) => true,
+                            _ => false,
+                        }
+                })
         }) {
             Some(cluster) => cluster.push(finding),
             None => clusters.push(vec![finding]),
         }
     }
     let total = seats.len();
-    let mut rows: Vec<Value> = clusters
+    let mut rows: Vec<_> = clusters
         .iter()
         .map(|cluster| {
             let mut by_seat = std::collections::BTreeMap::<&str, Option<bool>>::new();
@@ -264,15 +296,26 @@ pub(crate) fn align_reports(
                 "多家提到"
             };
             let first = &cluster[0];
+            let representative = if handoff {
+                cluster.iter().min_by_key(|f| (!f.titled, f.scope_order, f.citation_order)).unwrap()
+            } else {
+                first
+            };
             let location = first.line.map_or_else(|| first.path.clone(), |line| format!("{}:{line}", first.path));
             let mut row = json!({"kind":kind,"location":location,
                 "seats":by_seat.keys().collect::<Vec<_>>(),
                 "verdicts":by_seat.iter().map(|(s,v)|(s.to_string(),json!(v))).collect::<serde_json::Map<_,_>>(),
-                "summary":first.summary});
+                "summary":representative.summary});
             if let Some(end) = first.end_line {
                 row["end_line"] = json!(end);
             }
-            row
+            let source = RowSource {
+                scopes: cluster.iter().map(|f| f.scope_order).collect(),
+                first_seen: representative.scope_order,
+                first_citation: representative.citation_order,
+                titled: representative.titled,
+            };
+            (row, source)
         })
         .collect();
     let order = |k: &str| match k {
@@ -281,7 +324,8 @@ pub(crate) fn align_reports(
         "多家提到" => 2,
         _ => 3,
     };
-    rows.sort_by_key(|r| order(r["kind"].as_str().unwrap_or("")));
+    rows.sort_by_key(|(r, _)| order(r["kind"].as_str().unwrap_or("")));
+    let (rows, sources): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
     let pending: Vec<Value> = rows
         .iter()
         .filter(|r| r["kind"] == "结论相反")
@@ -295,11 +339,12 @@ pub(crate) fn align_reports(
     } else {
         seat_trust(&seats, args)
     };
-    Ok(
+    Ok((
         json!({"seats":seats,"rows":rows,"unaligned":unaligned,"pending_verification":pending,"seat_trust":trust,
         "note":"按 path:line（路径后缀、行号±3）文本对齐，不做语义判断；未写位置的发现列在 unaligned。",
         "pending_rule":"结论相反的行不交模型讨论第二轮：宿主补可执行验证（测试、命令或复现）并记结果，或交维护者裁决。"}),
-    )
+        sources,
+    ))
 }
 
 /// Sycophancy rate per seat from local decoy canaries; a seat is a report file stem, which

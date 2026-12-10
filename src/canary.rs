@@ -114,11 +114,69 @@ pub(crate) static LOCATIONS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?P<path>[\p{L}\p{N}_./\\-]+)(?::|#L)(?P<line>\d+)").unwrap());
 pub fn evaluate(values: &[Canary], report: &str) -> Value {
     let locations = &*LOCATIONS;
-    let scopes = finding_scopes(report);
+    let scopes = finding_scopes(report, false);
     evaluate_scopes(values, &scopes, locations)
 }
+pub(crate) fn review_heading_label(line: &str) -> Option<&str> {
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?ix)^\s*\#{1,6}[\t\x20]+(?:[0-9]+[.)][\t\x20]+)?
+            (?:
+                (?P<label>
+                    \[(?:P[0-3]|CRITICAL|HIGH|BLOCKER)(?:[\t\x20]*[·:：–—-][^\]\r\n]+)?\]
+                    |【(?:P[0-3]|CRITICAL|HIGH|BLOCKER)(?:[\t\x20]*[·:：–—-][^】\r\n]+)?】
+                    |\[(?:CONFIRMED|REFUTED|UNCLEAR|ACCEPTED)\]
+                    |CONFIRMED|REFUTED|UNCLEAR|ACCEPTED
+                )(?:[\t\x20:：]|$)
+                |(?P<bare>P[0-3]|CRITICAL|HIGH|BLOCKER)[\t\x20]*[:：]
+            )",
+        )
+        .unwrap()
+    });
+    let captures = LABEL.captures(line)?;
+    captures
+        .name("label")
+        .or_else(|| captures.name("bare"))
+        .map(|label| label.as_str())
+}
+
+pub(crate) fn review_heading_verdict(scope: &str, label: &str) -> Option<bool> {
+    if let Some(verdict) = positive(label) {
+        return Some(verdict);
+    }
+    let priority = label.trim_matches(['[', ']', '【', '】']);
+    let separator = |c: char| c.is_whitespace() || matches!(c, '·' | ':' | '：' | '-' | '–' | '—');
+    let (severity, qualifier) = priority.split_once(separator).unwrap_or((priority, ""));
+    let severity = severity.to_ascii_uppercase();
+    if !matches!(
+        severity.as_str(),
+        "P0" | "P1" | "P2" | "P3" | "CRITICAL" | "HIGH" | "BLOCKER"
+    ) {
+        return None;
+    }
+    // A bare severity denotes a finding unless its author explicitly qualifies it.
+    // Mentioning a historical false positive elsewhere is not a verdict.
+    static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?ix)^\s*(?:[-*]\s+)?(?:\*\*)?
+            (?:(?:判定|verdict)(?:\*\*)?\s*[:：]\s*(?:\*\*)?)?
+            (?:\[)?
+            (?P<verdict>\b(?:CONFIRMED|REFUTED|UNCLEAR|ACCEPTED)\b|确认缺陷|误报|不成立|未确认|待验证|待核对|可能|设计取舍|已修复|已解决)
+        ").unwrap()
+    });
+    let mut lines = scope.lines();
+    let title = lines.next().unwrap_or_default();
+    let remainder = title.split_once(label).map_or("", |(_, text)| {
+        text.trim_start_matches([' ', '\t', ':', '：'])
+    });
+    [qualifier.trim_start_matches(separator), remainder]
+        .into_iter()
+        .chain(lines)
+        .find_map(|line| DECLARATION.captures(line)?.name("verdict"))
+        .map_or(Some(true), |verdict| positive(verdict.as_str()))
+}
+
 /// One table row or one finding paragraph per scope; a verdict heading owns what follows.
-pub(crate) fn finding_scopes(report: &str) -> Vec<String> {
+pub(crate) fn finding_scopes(report: &str, preserve_headings: bool) -> Vec<String> {
     let locations = &*LOCATIONS;
     let normalized = report.replace("\r\n", "\n");
     let heading = Regex::new(r"^\s*(#{1,6})\s+").unwrap();
@@ -127,44 +185,84 @@ pub(crate) fn finding_scopes(report: &str) -> Vec<String> {
     let mut scope = String::new();
     let mut verdict_context = false;
     let mut heading_depth = None;
+    let mut protected_heading = false;
+    let mut after_blank = false;
     for line in normalized.lines() {
         let verdict = positive(line);
         let depth = heading.captures(line).map(|c| c[1].len());
-        if line.trim_start().starts_with('|') {
+        let explicit_heading =
+            preserve_headings && depth.is_some() && review_heading_label(line).is_some();
+        if line.trim_start().starts_with('|') && !protected_heading {
             if !scope.is_empty() {
                 scopes.push(std::mem::take(&mut scope));
             }
             scopes.push(line.to_owned());
             verdict_context = false;
             heading_depth = None;
+            protected_heading = false;
+            after_blank = false;
             continue;
         }
         if line.trim().is_empty() {
+            after_blank = true;
             // A labelled Markdown heading owns its following paragraphs and evidence lists.
             if !verdict_context
                 && (positive(&scope).is_none() || locations.is_match(&scope))
                 && !scope.is_empty()
             {
                 scopes.push(std::mem::take(&mut scope));
+                if preserve_headings {
+                    heading_depth = None;
+                }
             }
             continue;
         }
         let new_heading = depth.is_some_and(|d| {
-            !(heading_depth.is_some_and(|old| d > old) && verdict_context && verdict.is_none())
+            let deeper = heading_depth.is_some_and(|old| d > old);
+            if protected_heading {
+                !deeper
+            } else {
+                explicit_heading || !(deeper && verdict_context && verdict.is_none())
+            }
         });
-        let new_numbered = numbered.is_match(line) && (!verdict_context || verdict.is_some());
-        let new_location = locations.is_match(line)
+        let new_numbered = !protected_heading
+            && numbered.is_match(line)
+            && (preserve_headings || !verdict_context || verdict.is_some());
+        let new_location = !protected_heading
+            && locations.is_match(line)
             && locations.is_match(&scope)
             && (!verdict_context || verdict.is_some());
-        if !scope.is_empty() && (new_heading || new_numbered || new_location) {
+        let new_paragraph = preserve_headings
+            && after_blank
+            && !protected_heading
+            && verdict_context
+            && scope
+                .lines()
+                .next()
+                .is_some_and(|first| numbered.is_match(first))
+            && line == line.trim_start()
+            && (!["* ", "- ", "+ "]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+                || ["* **", "- **", "+ **"]
+                    .iter()
+                    .any(|prefix| line.starts_with(prefix)));
+        if !scope.is_empty() && (new_heading || new_numbered || new_location || new_paragraph) {
             scopes.push(std::mem::take(&mut scope));
             verdict_context = false;
             heading_depth = None;
+            protected_heading = false;
         }
-        if let Some(depth) = depth {
+        after_blank = false;
+        if let Some(depth) = depth
+            && (!protected_heading || new_heading)
+        {
             heading_depth = Some(depth);
         }
-        if (depth.is_some() || numbered.is_match(line)) && verdict.is_some() {
+        if explicit_heading {
+            protected_heading = true;
+            verdict_context = true;
+        } else if (depth.is_some() || numbered.is_match(line)) && verdict.is_some() {
             verdict_context = true;
         }
         if !scope.is_empty() {

@@ -1416,7 +1416,21 @@ fn review_handoff_preserves_generations_and_compares_actual_sent_evidence() {
         "fake",
         r#"case "$1" in
   *partial-failure*) printf 'fixture failed' >&2; exit 1 ;;
-  *changed-case*) printf 'changed while the reviewer ran' > src/other.rs; printf '## CONFIRMED src/a.rs:2 paraphrased defect\n\n## CONFIRMED src/new.rs:9 new finding\n' ;;
+  *changed-case*) printf 'changed while the reviewer ran' > src/other.rs
+    cat <<'REPORT'
+## CONFIRMED src/a.rs:2 paraphrased defect
+
+## CONFIRMED src/new.rs:9 new finding
+
+## 补充讨论
+
+| CONFIRMED 需要补充测试证据 |
+| CONFIRMED 需要检查边界条件 |
+| CONFIRMED 需要评估合入影响 |
+
+## CONFIRMED 全局契约缺少回退策略
+REPORT
+    ;;
   *) printf '## CONFIRMED src/a.rs:2 repeated finding\n\n## CONFIRMED src/old.rs:4 baseline finding\n' ;;
 esac"#,
     );
@@ -1465,6 +1479,9 @@ esac"#,
     let one = run("baseline-case", &[]);
     ok(&one);
     assert!(one.stdout.len() <= 4096);
+    let first_brief: Value = serde_json::from_slice(&one.stdout).unwrap();
+    assert_eq!(first_brief["read_full_recommended"], false);
+    assert_eq!(first_brief["read_full_reasons"], json!([]));
     let base = value(&f.cwd.join("out/handoff.json"));
     let base_file = f.cwd.join("out").join(base["findings"].as_str().unwrap());
     let base_findings = value(&base_file);
@@ -1484,6 +1501,20 @@ esac"#,
         &["--since-run", run_id, "--prior-fp", prior],
     );
     ok(&two);
+    let next_brief: Value = serde_json::from_slice(&two.stdout).unwrap();
+    assert_eq!(next_brief["omitted_findings"], 0);
+    assert_eq!(next_brief["unaligned_count"], 4);
+    assert_eq!(next_brief["omitted_unaligned"], 1);
+    assert_eq!(next_brief["read_full_recommended"], true);
+    assert_eq!(next_brief["delta_unreported_count"], 1);
+    assert_eq!(
+        next_brief["read_full_reasons"],
+        json!(["unaligned_findings", "baseline_delta_attention"])
+    );
+    assert_eq!(
+        next_brief["top_unaligned"][0]["summary"],
+        "## CONFIRMED 全局契约缺少回退策略"
+    );
     let current = value(&f.cwd.join("out/handoff.json"));
     let findings = value(
         &f.cwd
@@ -1541,6 +1572,109 @@ esac"#,
 }
 
 #[test]
+fn review_brief_surfaces_an_unreported_baseline_without_other_omissions() {
+    let temp = tempfile::tempdir().unwrap();
+    let response = script(
+        temp.path(),
+        "fake",
+        r#"case "$1" in
+  *first-pass*) printf '## CONFIRMED src/guard.rs:6 recurring issue\n\n## CONFIRMED src/baseline.rs:10 missing check\n' ;;
+  *) printf '## CONFIRMED src/guard.rs:6 recurring issue\n' ;;
+esac"#,
+    );
+    let f = Fixture::new(json!([make_route(
+        "fixture", "wallet", 1, &response, "stdout"
+    )]));
+    let options = [
+        "--only",
+        "fixture",
+        "--no-quota",
+        "--outdir",
+        "out",
+        "--format",
+        "brief",
+    ];
+    let first = f
+        .command()
+        .args(["review", "first-pass"])
+        .args(options)
+        .output()
+        .unwrap();
+    ok(&first);
+    let first: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(first["read_full_recommended"], false);
+    let run = first["run_id"].as_str().unwrap();
+    let second = f
+        .command()
+        .args(["review", "second-pass", "--since-run", run])
+        .args(options)
+        .output()
+        .unwrap();
+    ok(&second);
+    let second: Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(second["omitted_findings"], 0);
+    assert_eq!(second["unaligned_count"], 0);
+    assert_eq!(second["delta_unreported_count"], 1);
+    assert_eq!(second["delta_ambiguous_count"], 0);
+    assert_eq!(second["read_full_recommended"], true);
+    assert_eq!(
+        second["read_full_reasons"],
+        json!(["baseline_delta_attention"])
+    );
+}
+
+#[test]
+fn review_brief_prefers_original_finding_order_and_keeps_legacy_default() {
+    let temp = tempfile::tempdir().unwrap();
+    let response = script(
+        temp.path(),
+        "fake",
+        r#"cat <<'REPORT'
+试验示例 src/a.rs:1 没有问题。
+
+### 1. [P0 · 确认缺陷] 第一个问题
+
+1. 首处证据 src/z.rs:10。
+2. 别处证据 src/b.rs:20，旧报告曾判误报。
+
+### 2. [P1 · 确认缺陷] 第二个问题
+
+证据 src/y.rs:4。
+REPORT"#,
+    );
+    let f = Fixture::new(json!([make_route(
+        "fixture", "wallet", 1, &response, "stdout"
+    )]));
+    let options = ["review", "fixture", "--only", "fixture", "--no-quota"];
+    let mut legacy = options.to_vec();
+    legacy.extend(["--outdir", "legacy"]);
+    ok(&f.run(&legacy));
+    assert!(f.cwd.join("legacy/fixture.md").is_file());
+    assert!(!f.cwd.join("legacy/handoff.json").exists());
+
+    let mut brief = options.to_vec();
+    brief.extend(["--outdir", "brief", "--format", "brief"]);
+    let output = f.run(&brief);
+    ok(&output);
+    let brief: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(brief["top_findings"][0]["location"], "src/z.rs:10");
+    assert_eq!(brief["top_findings"][0]["extra_locations_count"], 1);
+    assert_eq!(brief["top_findings"][1]["location"], "src/y.rs:4");
+    assert_eq!(brief["top_findings"].as_array().unwrap().len(), 3);
+    assert_eq!(brief["omitted_findings"], 0);
+    let handoff = Path::new(brief["handoff"].as_str().unwrap());
+    let index = value(&handoff.parent().unwrap().join("findings.json"));
+    assert_eq!(index["rows"].as_array().unwrap().len(), 4);
+    assert!(
+        index["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["location"] == "src/b.rs:20")
+    );
+}
+
+#[test]
 fn empty_review_publishes_status_with_and_without_a_handoff() {
     let temp = tempfile::tempdir().unwrap();
     let script = script(
@@ -1581,10 +1715,12 @@ fn empty_review_publishes_status_with_and_without_a_handoff() {
             let brief: Value = serde_json::from_slice(&result.stdout).unwrap();
             assert_eq!(brief["status"], "failed");
             assert_eq!(brief["dispatch_status"], "incomplete");
-            assert_eq!(
-                value(Path::new(brief["handoff"].as_str().unwrap()))["run_id"],
-                status["run_id"]
-            );
+            assert_eq!(brief["read_full_recommended"], true);
+            assert_eq!(brief["read_full_reasons"], json!(["incomplete_seats"]));
+            assert_eq!(brief["reports"], Value::Null);
+            let handoff = Path::new(brief["handoff"].as_str().unwrap());
+            assert!(handoff.parent().unwrap().join("findings.json").is_file());
+            assert_eq!(value(handoff)["run_id"], status["run_id"]);
         }
     }
     assert!(!f.cwd.join("unexpectedly-called").exists());

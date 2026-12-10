@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
@@ -206,7 +206,9 @@ impl Handoff {
                         == Some(before)
             })
         });
-        let mut aligned = consensus::align_reports(&bodies, args, true)?;
+        // Provider order makes source-order ties independent of completion timing.
+        bodies.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        let (mut aligned, sources) = consensus::align_reports(&bodies, args, true)?;
         let rows = aligned["rows"].as_array_mut().context("findings missing")?;
         annotate_rows(rows, matching_workspace.map(PathBuf::as_path));
         let reported_routes: BTreeSet<_> = reports
@@ -242,8 +244,15 @@ impl Handoff {
             "rows": aligned["rows"], "unaligned": aligned["unaligned"],
             "delta": delta,
         });
-        let mut top: Vec<_> = findings["rows"].as_array().unwrap().iter().collect();
-        top.sort_by_key(|row| row["ungrounded"] == true);
+        let (top, omitted) = brief_findings(findings["rows"].as_array().unwrap(), &sources);
+        let unaligned = findings["unaligned"].as_array().unwrap();
+        let mut unaligned_preview: Vec<_> = unaligned.iter().collect();
+        unaligned_preview.sort_by_key(|row| {
+            !row["summary"]
+                .as_str()
+                .and_then(|summary| summary.strip_prefix('#'))
+                .is_some_and(|heading| heading.trim_start_matches('#').starts_with(' '))
+        });
         let mut envelope = json!({
             "schema_version": 1, "run_id": run, "status": outcome, "dispatch_status": status["status"],
             "target_seats": status["targetSeats"], "complete_seats": reports.len(),
@@ -251,9 +260,17 @@ impl Handoff {
             "disagreements": relative.join("disagreements.md"),
             "feedback": relative.join("feedback.tsv"), "feedback_reports": relative.join("reports"),
             "evidence": evidence, "seats": seats,
-            "top_findings": top.iter().take(8).copied().collect::<Vec<_>>(),
-            "omitted_findings": top.len().saturating_sub(8),
+            "top_findings": top,
+            "omitted_findings": omitted,
+            "unaligned_count": unaligned.len(),
+            "top_unaligned": unaligned_preview.iter().take(3).collect::<Vec<_>>(),
         });
+        if let Some(delta) = findings["delta"].as_object() {
+            envelope["delta_unreported_count"] =
+                json!(delta["unreported"].as_array().map_or(0, Vec::len));
+            envelope["delta_ambiguous_count"] =
+                json!(delta["ambiguous"].as_array().map_or(0, Vec::len));
+        }
         artifacts.push((
             "dispatch.json".into(),
             serde_json::to_string_pretty(status)?,
@@ -284,6 +301,63 @@ impl Handoff {
     }
 }
 
+fn brief_findings(rows: &[Value], sources: &[consensus::RowSource]) -> (Vec<Value>, usize) {
+    let mut order: Vec<_> = rows.iter().zip(sources).collect();
+    order.sort_by_key(|(row, source)| {
+        let agreement = match row["kind"].as_str() {
+            Some("结论相反") => 0,
+            Some("全部提到") => 1,
+            Some("多家提到") => 2,
+            _ => 3,
+        };
+        (
+            row["ungrounded"] == true,
+            agreement,
+            !source.titled,
+            source.first_seen,
+            source.first_citation,
+        )
+    });
+    // Group the preview only. The full index retains each aligned location.
+    let mut owners = BTreeMap::<usize, usize>::new();
+    let mut groups: Vec<(&Value, Vec<Value>)> = Vec::new();
+    for (row, source) in order {
+        let mut scopes = source.scopes.iter();
+        let owner = scopes.next().and_then(|scope| owners.get(scope));
+        // A shared reference is insufficient when another seat contributes a new
+        // scope, and every conflicting location needs its own verification.
+        if let Some(owner) = owner
+            && row["kind"] != "结论相反"
+            && scopes.all(|scope| owners.get(scope) == Some(owner))
+        {
+            groups[*owner].1.push(json!({
+                "finding_id": row["finding_id"], "location": row["location"],
+                "end_line": row["end_line"],
+            }));
+        } else {
+            let index = groups.len();
+            for scope in &source.scopes {
+                owners.entry(*scope).or_insert(index);
+            }
+            groups.push((row, Vec::new()));
+        }
+    }
+    let omitted = groups.len().saturating_sub(8);
+    let top = groups
+        .into_iter()
+        .take(8)
+        .map(|(row, extra)| {
+            let mut row = row.clone();
+            row["extra_locations_count"] = json!(extra.len());
+            if !extra.is_empty() {
+                row["extra_locations"] = json!(extra);
+            }
+            row
+        })
+        .collect();
+    (top, omitted)
+}
+
 pub(crate) fn print_brief(root: &Path, envelope: &Value) -> Result<()> {
     let location = root.join(
         envelope["generation"]
@@ -307,10 +381,18 @@ fn compact_brief(location: &Path, envelope: &Value) -> Result<String> {
                 "finding_id":row["finding_id"],"kind":clip(&row["kind"], 16),
                 "location":clip(&row["location"], 160), "summary":clip(&row["summary"], 240),
                 "ungrounded":row["ungrounded"],"delta_status":clip(&row["delta_status"], 24),
+                "extra_locations_count":row["extra_locations_count"],
             })
         })
         .collect();
     let mut omitted = envelope["omitted_findings"].as_u64().unwrap_or_default();
+    let unaligned_count = envelope["unaligned_count"].as_u64().unwrap_or_default();
+    let mut unaligned: Vec<_> = envelope["top_unaligned"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|row| json!({"seat":clip(&row["seat"], 64),"summary":clip(&row["summary"], 120)}))
+        .collect();
     let mut failures: Vec<_> = envelope["seats"]
         .as_array()
         .into_iter()
@@ -319,30 +401,60 @@ fn compact_brief(location: &Path, envelope: &Value) -> Result<String> {
         .map(|seat| json!({"route":seat["route"],"status":seat["status"]}))
         .collect();
     let mut omitted_failures = 0usize;
+    let complete_seats = envelope["complete_seats"].as_u64().unwrap_or_default();
+    let target_seats = envelope["target_seats"].as_u64().unwrap_or_default();
+    let no_located_findings = complete_seats > 0 && findings.is_empty() && omitted == 0;
+    let has_failed_seats = !failures.is_empty();
+    let delta_unreported = envelope["delta_unreported_count"].as_u64();
+    let delta_ambiguous = envelope["delta_ambiguous_count"].as_u64();
+    let baseline_needs_attention =
+        delta_unreported.unwrap_or_default() > 0 || delta_ambiguous.unwrap_or_default() > 0;
     let mut brief = json!({
         "schema_version": 1, "run_id": envelope["run_id"], "status": envelope["status"],
         "dispatch_status":envelope["dispatch_status"],
         "complete_seats": envelope["complete_seats"], "target_seats": envelope["target_seats"],
         "handoff": location.join("handoff.json"),
         "feedback": "feedback.tsv", "disagreements": "disagreements.md",
+        "findings": "findings.json", "reports": (complete_seats > 0).then_some("reports"),
+        "unaligned_count": unaligned_count,
     });
+    if delta_unreported.is_some() || delta_ambiguous.is_some() {
+        brief["delta_unreported_count"] = json!(delta_unreported.unwrap_or_default());
+        brief["delta_ambiguous_count"] = json!(delta_ambiguous.unwrap_or_default());
+    }
     loop {
+        let reasons: Vec<_> = [
+            (omitted > 0, "omitted_findings"),
+            (unaligned_count > 0, "unaligned_findings"),
+            (complete_seats < target_seats, "incomplete_seats"),
+            (has_failed_seats, "failed_seats"),
+            (no_located_findings, "no_located_findings"),
+            (baseline_needs_attention, "baseline_delta_attention"),
+        ]
+        .into_iter()
+        .filter_map(|(applies, reason)| applies.then_some(reason))
+        .collect();
         brief["top_findings"] = json!(findings);
         brief["omitted_findings"] = json!(omitted);
+        brief["top_unaligned"] = json!(unaligned);
+        brief["omitted_unaligned"] = json!(unaligned_count.saturating_sub(unaligned.len() as u64));
+        brief["read_full_recommended"] = json!(!reasons.is_empty());
+        brief["read_full_reasons"] = json!(reasons);
         brief["failed_seats"] = json!(failures);
         brief["omitted_failed_seats"] = json!(omitted_failures);
         let text = serde_json::to_string(&brief)?;
         if text.len() < 4096 {
             return Ok(text);
         }
-        if failures.len() > 4 || findings.is_empty() {
-            if failures.pop().is_none() {
-                bail!("handoff path too long for brief output");
-            }
+        if unaligned.pop().is_some() {
+            continue;
+        }
+        if failures.len() <= 4 && findings.pop().is_some() {
+            omitted += 1;
+        } else if failures.pop().is_some() {
             omitted_failures += 1;
         } else {
-            findings.pop();
-            omitted += 1;
+            bail!("handoff path too long for brief output");
         }
     }
 }
@@ -657,7 +769,7 @@ mod tests {
     fn file_scope_ranges_and_long_brief_rows_keep_their_meaning() {
         let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join("a.rs"), "one\ntwo\nthree\n").unwrap();
-        let report = consensus::align_reports(
+        let (report, _) = consensus::align_reports(
             &[("stub".into(), "## CONFIRMED `a.rs` whole file\n".into())],
             &Args::default(),
             true,
@@ -689,6 +801,237 @@ mod tests {
     }
 
     #[test]
+    fn brief_keeps_titled_findings_in_source_order_and_groups_extra_locations() {
+        let reports = [(
+            "reviewer".into(),
+            r#"
+试验示例：src/a.rs:1 假设无问题。
+
+### 1. [P0 · 确认缺陷] 同位置的新问题被误贴历史误报
+
+1. 示例一处为 src/z.rs:40。
+2. 曾判误报的例子也可在 src/b.rs:6 观察。
+补充证据：src/m.rs:70。
+
+#### 确认附加说明
+
+另一处源码证据为 src/z.rs:70。
+
+### 2. [P1 · 确认缺陷] 同一文件相邻处是独立问题
+
+证据：src/z.rs:41。
+
+### 3. [P2 · 待验证风险] 暂时没有定位
+"#
+            .into(),
+        )];
+        let (index, sources) = consensus::align_reports(&reports, &Args::default(), true).unwrap();
+        let rows = index["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 6);
+        assert_eq!(
+            index["unaligned"][0]["summary"],
+            "### 3. [P2 · 待验证风险] 暂时没有定位"
+        );
+        let (top, omitted) = brief_findings(rows, &sources);
+        assert_eq!(omitted, 0);
+        assert_eq!(top.len(), 3);
+        assert_eq!(top[0]["location"], "src/z.rs:40");
+        assert_eq!(
+            top[0]["summary"],
+            "### 1. [P0 · 确认缺陷] 同位置的新问题被误贴历史误报"
+        );
+        assert_eq!(top[0]["verdicts"]["reviewer"], true);
+        assert_eq!(top[0]["extra_locations_count"], 3);
+        assert_eq!(top[0]["extra_locations"][0]["location"], "src/b.rs:6");
+        assert_eq!(top[1]["location"], "src/z.rs:41");
+        assert_eq!(top[1]["extra_locations_count"], 0);
+        assert_eq!(top[2]["location"], "src/a.rs:1");
+    }
+
+    #[test]
+    fn brief_ranks_agreement_without_reordering_the_legacy_consensus() {
+        let reports = [
+            (
+                "first".into(),
+                "## CONFIRMED src/a.rs:2 single\n\n## CONFIRMED src/z.rs:10 common\n\n## CONFIRMED src/m.rs:4 disputed\n\n## CONFIRMED src/y.rs:5 two seats\n"
+                    .into(),
+            ),
+            (
+                "second".into(),
+                "## CONFIRMED src/z.rs:10 common\n\n## REFUTED src/m.rs:4 disputed\n\n## CONFIRMED src/y.rs:5 two seats\n"
+                    .into(),
+            ),
+            ("third".into(), "## CONFIRMED src/z.rs:10 common\n".into()),
+        ];
+        let (legacy, _) = consensus::align_reports(&reports, &Args::default(), false).unwrap();
+        assert_eq!(legacy["rows"][1]["location"], "src/a.rs:2");
+        let (index, sources) = consensus::align_reports(&reports, &Args::default(), true).unwrap();
+        let (top, omitted) = brief_findings(index["rows"].as_array().unwrap(), &sources);
+        assert_eq!(omitted, 0);
+        let locations: Vec<_> = top
+            .iter()
+            .map(|row| row["location"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            locations,
+            ["src/m.rs:4", "src/z.rs:10", "src/y.rs:5", "src/a.rs:2"]
+        );
+    }
+
+    #[test]
+    fn brief_preserves_independent_seat_scopes_and_every_conflict() {
+        let first = (
+            "seat-a".into(),
+            "## CONFIRMED 两处缺少校验，见 src/auth.rs:10 和 src/pay.rs:20".into(),
+        );
+        for (second_body, kind) in [
+            (
+                "## CONFIRMED src/auth.rs:10 权限检查\n\n## CONFIRMED src/pay.rs:20 资金检查",
+                "全部提到",
+            ),
+            (
+                "## REFUTED src/auth.rs:10 已拦截\n\n## REFUTED src/pay.rs:20 幂等重入",
+                "结论相反",
+            ),
+            (
+                "## REFUTED 两处都有保护，见 src/auth.rs:10 和 src/pay.rs:20",
+                "结论相反",
+            ),
+        ] {
+            let (index, sources) = consensus::align_reports(
+                &[first.clone(), ("seat-b".into(), second_body.into())],
+                &Args::default(),
+                true,
+            )
+            .unwrap();
+            let (top, omitted) = brief_findings(index["rows"].as_array().unwrap(), &sources);
+            assert_eq!(omitted, 0);
+            assert_eq!(top.len(), 2);
+            assert_eq!(top[0]["location"], "src/auth.rs:10");
+            assert_eq!(top[1]["location"], "src/pay.rs:20");
+            assert!(top.iter().all(|row| row["kind"] == kind));
+        }
+    }
+
+    #[test]
+    fn severity_headings_keep_table_evidence_and_conflict_with_refutations() {
+        for heading in [
+            "[P0]",
+            "[P0 - 确认缺陷]",
+            "[P0: 缺陷]",
+            "P0:",
+            "[Critical]",
+            "[High]",
+            "[Blocker]",
+        ] {
+            let (index, _) = consensus::align_reports(
+                &[
+                    (
+                        "first".into(),
+                        format!(
+                            "### 1. {heading} 权限检查缺失\n\n| 现象 | 记录 |\n| --- | --- |\n| 备注 | 上轮曾误报 |\n\n证据：src/auth.rs:10"
+                        ),
+                    ),
+                    ("second".into(), "### [REFUTED] src/auth.rs:10 已有拦截".into()),
+                ],
+                &Args::default(),
+                true,
+            )
+            .unwrap();
+            assert_eq!(index["unaligned"], json!([]), "{heading}");
+            assert_eq!(index["rows"][0]["kind"], "结论相反", "{heading}");
+            assert_eq!(index["rows"][0]["verdicts"]["first"], true, "{heading}");
+            assert_eq!(
+                index["rows"][0]["summary"],
+                format!("### 1. {heading} 权限检查缺失")
+            );
+        }
+        assert_eq!(
+            crate::canary::review_heading_verdict("### [P0] 历史问题\n\n**判定**：REFUTED", "[P0]"),
+            Some(false)
+        );
+        assert_eq!(
+            crate::canary::review_heading_verdict("### [P0] 待验证", "[P0]"),
+            None
+        );
+    }
+
+    #[test]
+    fn loose_numbered_notes_do_not_inherit_a_later_sections_citations() {
+        let (index, _) = consensus::align_reports(
+            &[(
+                "first".into(),
+                "3. 已确认家族过滤组合，需单独检查。\n\n4. 未实测项。\n\n* **引用格式**：例子 src/a.rs:10。".into(),
+            )],
+            &Args::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            index["unaligned"][0]["summary"],
+            "3. 已确认家族过滤组合，需单独检查。"
+        );
+        let row = &index["rows"][0];
+        assert_eq!(row["location"], "src/a.rs:10");
+        assert_eq!(row["summary"], "* **引用格式**：例子 src/a.rs:10。");
+    }
+
+    #[test]
+    fn brief_keeps_coverage_signals_when_its_budget_hides_rows() {
+        let rows: Vec<_> = (1..=8)
+            .map(|line| {
+                json!({"location":format!("src/core.rs:{line}"),"summary":"关键缺陷，需阅读证据。".repeat(40)})
+            })
+            .collect();
+        let unaligned = json!([
+            {"seat":"reviewer","summary":"需要阅读全文。".repeat(40)},
+            {"seat":"reviewer","summary":"未定位的第二条发现"}
+        ]);
+        let envelope = json!({
+            "complete_seats":1,"target_seats":2,"top_findings":rows,
+            "omitted_findings":1,"unaligned_count":4,"top_unaligned":unaligned,
+            "delta_unreported_count":1,"delta_ambiguous_count":2,
+            "seats":[{"route":"reviewer","status":"ok"},{"route":"second","status":"quota"}]
+        });
+        let output = compact_brief(Path::new("out/runs/example"), &envelope).unwrap();
+        assert!(output.len() < 4096);
+        let brief: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(brief["unaligned_count"], 4);
+        assert_eq!(brief["top_unaligned"], json!([]));
+        assert_eq!(brief["omitted_unaligned"], 4);
+        assert_eq!(brief["delta_unreported_count"], 1);
+        assert_eq!(brief["delta_ambiguous_count"], 2);
+        assert_eq!(brief["read_full_recommended"], true);
+        assert_eq!(
+            brief["read_full_reasons"],
+            json!([
+                "omitted_findings",
+                "unaligned_findings",
+                "incomplete_seats",
+                "failed_seats",
+                "baseline_delta_attention"
+            ])
+        );
+        let visible = brief["top_findings"].as_array().unwrap().len() as u64;
+        assert!(visible < 8);
+        assert_eq!(visible + brief["omitted_findings"].as_u64().unwrap(), 9);
+        assert_eq!(brief["findings"], "findings.json");
+        assert_eq!(brief["reports"], "reports");
+    }
+
+    #[test]
+    fn brief_recommends_reading_reports_when_no_findings_were_extracted() {
+        let output = compact_brief(
+            Path::new("out/runs/example"),
+            &json!({"complete_seats":1,"target_seats":1}),
+        )
+        .unwrap();
+        let brief: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(brief["read_full_recommended"], true);
+        assert_eq!(brief["read_full_reasons"], json!(["no_located_findings"]));
+    }
+
+    #[test]
     fn ambiguous_candidates_do_not_inherit_a_baseline_verdict() {
         let baseline = json!({"rows":[
             {"finding_id":"prior","location":"a.rs:5","summary":"session lock lost during transaction"}
@@ -706,6 +1049,22 @@ mod tests {
         assert!(rows.iter().all(|row| row["delta_status"].is_null()));
         assert_eq!(delta["ambiguous"][0]["finding_id"], "prior");
         assert_eq!(delta["unreported"], json!([]));
+        let brief = compact_brief(
+            Path::new("out/runs/example"),
+            &json!({
+                "complete_seats":1,"target_seats":1,"top_findings":rows,
+                "delta_unreported_count":0,
+                "delta_ambiguous_count":delta["ambiguous"].as_array().unwrap().len()
+            }),
+        )
+        .unwrap();
+        let brief: Value = serde_json::from_str(&brief).unwrap();
+        assert_eq!(brief["delta_ambiguous_count"], 1);
+        assert_eq!(brief["read_full_recommended"], true);
+        assert_eq!(
+            brief["read_full_reasons"],
+            json!(["baseline_delta_attention"])
+        );
     }
 
     #[test]
@@ -780,7 +1139,7 @@ mod tests {
         fs::write(temp.path().join("src/a.rs"), "fixture").unwrap();
         fs::create_dir(temp.path().join("docker")).unwrap();
         fs::write(temp.path().join("docker/Dockerfile"), "fixture").unwrap();
-        let report = consensus::align_reports(&[
+        let (report, _) = consensus::align_reports(&[
             ("first".into(),"## CONFIRMED `ctx.save_status` and `v0.2` and `obj.run()` skip check\n\n## CONFIRMED `stdout/stderr` and `application/json` issue\n\n## CONFIRMED `./src/a.rs` missing guard\n\n## CONFIRMED `docker/Dockerfile` issue\n".into()),
             ("second".into(),"## CONFIRMED `src\\a.rs` guard absent\n".into()),
         ], &Args::default(),true).unwrap();
