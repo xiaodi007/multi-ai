@@ -18,6 +18,8 @@ fn updates_flag_newer_vendor_versions_and_delegation_revalidation() {
         "case \"$2\" in @anthropic-ai/claude-code) echo 2.1.310;; *) echo 0.200.0;; esac",
     );
     fake("codex", "echo 'codex-cli 0.164.0'");
+    fake("agy", "echo '1.5.28'");
+    fake("curl", "echo '{\"tag_name\":\"1.5.29\"}'");
     fake(
         "grok",
         "if [ \"$1\" = update ]; then echo '{\"latestVersion\":\"1.0.99\"}'; else echo 'grok 1.0.67 (2fe064390d07) [stable]'; fi",
@@ -52,5 +54,8 @@ fn updates_flag_newer_vendor_versions_and_delegation_revalidation() {
     assert_eq!(row("codex")["upgrade_needs_revalidation"], false);
     assert_eq!(row("grok")["update_available"], true);
     assert_eq!(row("grok")["upgrade_needs_revalidation"], true);
+    assert_eq!(row("agy")["latest"], "1.5.29");
+    assert_eq!(row("agy")["delegation_validated"], "1.5.28");
+    assert_eq!(row("agy")["upgrade_needs_revalidation"], true);
     assert_eq!(row("kimi")["installed"], Value::Null);
 }

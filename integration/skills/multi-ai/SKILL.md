@@ -17,7 +17,7 @@ For authorized delegation, read [references/delegation.md](references/delegation
 
 用 `scripts/run.sh scorecard --task-type X --json` 和 `scripts/run.sh recommend --task-type X --jobs N --cwd WORKTREE --only AUTHORIZED_ROUTES…` 核对同任务、同模型身份的实测。资料不足时按 `guidance.use_when` 起选。[模型选用指南与历史记录](references/route-traits.md) 给出了各 CLI 的例子和官方来源。纯文本 API 只处理已附材料。仓库读取按实际通路权限选，受控写代码用 `delegate implement`。
 
-Antigravity 常规任务选 `agy-cli`（Hydrogen Medium）。单步快筛用 Hydrogen Low，跨文件调试或复核用 High，难查的多步推理或反例用 XHigh。其他档位按 `routes` 给出的通路 ID 明确指定。对有 `guidance.sunset` 的模型做历史复跑前用 `doctor --models --only ROUTE` 核对当前账号。用 `usage --json` 查 Gemini 与 Claude/GPT 各自的账户额度，单次 Antigravity token 数在 `run --json` 的 `response.usage`。
+Antigravity 常规任务选 `agy-cli`（Hydrogen Medium）。单步快筛用 Hydrogen Low，跨文件调试或复核可显式选 Hydrogen High 或 Neon，复杂架构取舍可选 Carbon。Claude Sonnet 5.5、Opus 5.5 和 Orchestrator 的通路 ID 以 `routes` 为准。用 `doctor --models --only ROUTE` 对照当前账号模型，用 `usage --json` 查 Gemini 和合作伙伴模型的账户额度。单次 Antigravity token 数在 `run --json` 的 `response.usage`。
 
 宿主事先确认的事实才可用作金丝雀：run 的 `--canary-file` 读 JSON 数组，batch 每项写 `canaries: [{"match":"src/a.rs:42","expect":"真问题"}]`（诱饵加 `"decoy":true`，只计附和率，不计召回）；其他 match 为正则，有歧义可加 `regex:` 前缀。答案不传给模型。要求报告按 `位置 | 判定 | 证据` 输出；核对路径后缀、行号±3，同表格行/发现段落内判定（明确判定标题可承接后续证据列表），否定/待定不算命中。自动 source=canary 只测召回，测不了精度。不要把模型自己的结论做真值；召回低时先复查提示判据是否漏了缺陷类别。状态的 canary_results 可供抽查。
 

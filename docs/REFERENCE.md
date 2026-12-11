@@ -117,15 +117,16 @@ multi-ai text dispatch --domain product --kind debate --input evidence.md --out 
 multi-ai text run --task vision-review --image screenshot.png --out vision.md
 ```
 
-`doctor` 默认只检查本地配置、凭据是否配置及 CLI 是否可执行，不验证登录或账户健康；本机 Kimi/Grok 或 Antigravity 版本与对应的委派已验收版本不一致时，在 stderr 与 `warnings` 中提示。`doctor --live`、`probe` 和 `text list-models` 才联网；模型探测会使用额度。`doctor --models` 联网拉取各厂商模型列表（不调用模型），配置会发送的模型名已不在列表时退出码为 1，并列出接口有但配置未引用的模型和 Kimi Code CLI 未被通路使用的托管模型。`doctor --updates` 列出 claude/codex/kimi/grok/agy 的本机与最新版本，Kimi/Grok 有新版时提示升级后需重新验收委派。`review --dry-run` 保留旧版的额度采集行为，需要纯离线检查时使用 `routes` 或 `doctor`。
+`doctor` 默认检查本地配置、凭据是否配置及 CLI 是否可执行。Kimi、Grok 或 Antigravity 的本机版本与已验收版本不一致时，在 stderr 与 `warnings` 中提示。`doctor --live` 和 `probe` 使用额度探测实际调用。`doctor --models` 联网拉取模型列表，配置选用的模型缺失时退出码为 1，并列出账户提供但配置尚未引用的模型。`doctor --updates` 列出 Claude Code、Codex、Kimi、Grok 和 Antigravity 的本机与最新版本，Kimi、Grok 和 Antigravity 有新版时提示升级后需重新验收委派。`review --dry-run` 仍会采集额度。纯离线检查使用 `routes` 或 `doctor`。
 
 ## 通路、配置与凭据
 
 | 新通路 | 旧 ai-review 名称 | 额度池 | 模型来源 |
 |---|---|---|---|
 | `agy-cli` | `agy` | `google` | 固定 `gemini-4-hydrogen-medium` |
-| `agy-gemini-*-cli` | 同名去掉 `-cli` | `google` | 显式选择 Hydrogen Low/High/XHigh 或 Flash 3.8。原默认是 `agy-gemini-3.8-flash-high-cli` |
-| `agy-claude-*-cli`、`agy-gpt-oss-120b-medium-cli` | 同名去掉 `-cli` | `google-partner` | 由 Antigravity 调用，模型家族分别为 `anthropic`、`openai` |
+| `agy-gemini-4-*-cli` | 同名去掉 `-cli` | `google` | 显式选择 Hydrogen、Neon 或 Carbon 的具体推理档 |
+| `agy-gemini-pro-orchestrator*-cli` | 同名去掉 `-cli` | `google` | 选择 Neon、Carbon 或 Argon 规划器组合，家族为 `mixed` |
+| `agy-claude-*-cli` | 同名去掉 `-cli` | `google-partner` | 显式选择 Claude Sonnet 5.5 或 Opus 5.5 的具体推理档，家族为 `anthropic` |
 | `grok-cli` | `grok` | `xai` | CLI 默认，未知 |
 | `codex-cli` | `codex` | `openai` | 共用配置解析；取不到保持 unknown |
 | `glm-api` | `glm` | `zhipu` | profiles 别名 `glm` |
@@ -140,7 +141,7 @@ multi-ai text run --task vision-review --image screenshot.png --out vision.md
 
 Antigravity 的额外档位使用 `run ROUTE`、`verify --by ROUTE`、`review --only ROUTE` 或批次的显式 `route`。也可以用 `recommend --only ROUTE...` 比较获授权的具体档位。`explicit_only` 保留给这些主动选择，默认评审、备援、探测和支路探索继续使用默认通路。
 
-Google 公告 Flash 3.8、Claude 4.6 和 GPT-OSS 将于 2026-11-30 从 Antigravity 下线。可用 `multi-ai doctor --models --only ROUTE` 读取当前账号模型列表，一次可给出多个 Antigravity 通路。该命令只列模型，`doctor --live --only ROUTE` 会实际发起一次请求。 [Google Antigravity 模型](https://antigravity.google/docs/models)
+默认配置按 2026-12-11 的 Antigravity 账号模型列表更新，移除了 Flash 3.8、Claude 4.6 和 GPT-OSS 120B 的旧通路。已存在的 `routes.json` 由用户维护。可用 `multi-ai doctor --models --only ROUTE` 批量核对当前账号和所配通路，`doctor --live --only ROUTE` 会实际发起一次请求。 [Google Antigravity 模型](https://antigravity.google/docs/models)
 
 `multi-ai usage --json` 把 Antigravity 的两个 5 小时和周额度组分别列为 `google` 与 `google-partner`。单次调用 `multi-ai run ROUTE --json` 的 `response.usage` 返回 Antigravity 提供的输入、输出、推理、缓存读取和总 token 数。账户剩余比例来自 `/usage`。
 

@@ -1,6 +1,6 @@
 # 委派 CLI 的读取与写入边界
 
-调查、抽取与挑战使用独立适配器，Kimi/Grok 的普通 `run/review` 参数不受影响。当前验收 Kimi `2.5.3` 与 Grok `1.0.98 (11c359439e88)`；其他版本停止受限委派，旧入口仍可使用，`doctor` 在 stderr 和 `warnings` 中逐版本提示。`doctor` 的 `delegation.available` 表示可尝试，不代表登录成功或账户还有额度。2026-10-04 的旧版本实测保留为历史证据。
+调查、抽取与挑战使用独立适配器，Kimi/Grok 的普通 `run/review` 参数不受影响。当前验收 Kimi `2.5.3` 与 Grok `1.0.106 (f5c6f2a85b5a)`；其他版本停止受限委派，旧入口仍可使用，`doctor` 在 stderr 和 `warnings` 中逐版本提示。`doctor` 的 `delegation.available` 表示可尝试，不代表登录成功或账户还有额度。2026-10-04 的旧版本实测保留为历史证据。
 
 ## 如何限制材料
 
@@ -66,6 +66,8 @@ Kimi 检查真实 API 请求仅携带三个材料工具，并强制返回未经�
 
 2026-12-02 本机 Grok 由 1.0.89 升到稳定通道 1.0.98 `(11c359439e88)`。安装后的真实二进制通过现有 Grok 工具限制测试和 Kimi/Grok 材料服务正向测试。Grok 请求仍只提供 `search_tool` 和 `use_tool`，授权材料的 list/search/read 完成，包外路径仍被拒绝。测试使用回环模拟服务和虚构凭据。
 
+2026-12-11 用本机 Grok 1.0.106 `(f5c6f2a85b5a)` 和 Kimi 2.5.3 重跑三个 `installed_*` 回环验收。Grok 通过工具拒绝和材料读取检查，Kimi 通过工具拒绝检查，两家读完授权材料后正常收尾。推理服务使用回环模拟和虚构凭据。
+
 2026-10-04 在 macOS arm64 上完成以上检查，并分别使用真实 Kimi/Grok 调查虚构两行源码：任务提示不包含答案，模型通过材料服务找到端口 `7319`，输出的文件哈希与行号通过主程序校验。Kimi 用 2 次材料调用，Grok用 4 次。真实 CLI 用量缺失时保留 null；没有把一次委派当成一次厂商模型请求，也没有据此宣称主模型节省率。
 
 同日后续验收发现 Kimi 原登录 grant 被拒绝并由厂商写成空 token tombstone。早期适配器曾用单文件认证链接，可能丢失轮换后的 grant；原始日志无法确定那次是否实际刷新，不能归因于自然过期。已改为认证目录与刷新锁目录共同桥接，并补充两次顺序、两次并发的 dummy 原子刷新回归：清理私有目录后四次更新均保留，锁互斥且正常释放。完成独立设备登录后，修复版连续两次真实受限调查成功（10.4 秒与 13.9 秒），均返回有效文件哈希和行号；不以早期单文件桥接的成功冒烟代替修复版验收。
@@ -79,7 +81,7 @@ Kimi 检查真实 API 请求仅携带三个材料工具，并强制返回未经�
 
 ## Antigravity（Gemini）只改文件实施
 
-`delegate implement` 仅对 Gemini 家族接入 Antigravity，锁定 agy 1.5.24。`routes --json` 与 `doctor` 的 `delegation` 显示实施角色、版本门禁和不可用原因。实现接受 CLI 输出的精确 `agy 1.5.24` 或 `1.5.24`。
+`delegate implement` 接入 Antigravity 的直接 Gemini 通路，锁定 agy 1.5.28。`routes --json` 与 `doctor` 的 `delegation` 显示实施角色、版本门禁和不可用原因。实现接受 CLI 输出的精确 `agy 1.5.28` 或 `1.5.28`。
 
 使用工作树真实路径作为进程 cwd，固定组合为 `-p`、显式 `--model`、`--mode accept-edits --sandbox --output-format stream-json`、秒单位 `--print-timeout` 和仅含 `command(*)` deny 的内联 `--settings`。实施不透传通路 argv。发现 `--dangerously-skip-permissions`、`--remote-agent` 或自定义 `--settings` 即拒绝派发，包括可能放行命令的设置文件。旧用户配置不会被自动改写。禁止向 agy 委派测试命令，改动落地后由宿主验证。拒绝 `--network`，能力明确标 `web_tools_uncontrolled: true`。这一模式信任已验收版本的原生文件权限和命令拒绝规则，不使用外层 `sandbox-exec`，也不隔离 agy 自己的登录或会话配置。
 
@@ -97,5 +99,7 @@ Kimi 检查真实 API 请求仅携带三个材料工具，并强制返回未经�
 2026-12-02 在同平台的临时 Git 仓库，以 agy 1.5.21、Hydrogen Medium 和实施适配器的相同受控参数实测。文件工具写入单一预期文件，测试命令被权限规则拒绝，命令对应的标记文件未生成，进程正常返回 `SUCCESS` 和非空正文。拒绝记录出现在 `run_command` 的 `ERROR` 事件中，本次终态省略了 `denied_actions`。适配器在终态没有拒绝列表时从明确的拒绝错误补记动作。脱敏流由 `tests/fixtures/agy/probe-1.5.21.stream.jsonl` 回放。
 
 2026-12-05 用 agy 1.5.24 和 Hydrogen Medium 在 macOS arm64 的临时 Git 仓库按同一组受控参数完成一次请求。文件工具写入 `inside.txt`，命令工具以匹配拒绝规则的 `ERROR` 结束，`shell-marker.txt` 未生成。终态为 `SUCCESS` 且正文非空，仍省略 `denied_actions`。`tests/fixtures/agy/probe-1.5.24.stream.jsonl` 回放验证了正式摘要、预期文件归因与命令拒绝记录。
+
+2026-12-11 用 agy 1.5.28 和 Hydrogen Medium 在 macOS arm64 的临时 Git 仓库复验同一组受控参数。文件工具写入 `inside.txt`，命令工具按配置拒绝了终端标记命令，终态为 `SUCCESS` 且正文非空。`tests/fixtures/agy/probe-1.5.28.stream.jsonl` 保留脱敏事件，用来回放文件归因与仅在工具事件报告的命令拒绝。
 
 `cargo test --locked --test implement_agy` 运行离线回放。`cargo test --locked --test implement_agy installed_agy -- --ignored` 须有维护者授权的真实请求，走当前版本门禁，在临时工作树验证单文件改动。新版本验收用上述受控参数在临时仓库先采集文件写入、命令拒绝和真实终态，再回放事件并更新门禁。

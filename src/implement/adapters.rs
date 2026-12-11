@@ -497,6 +497,8 @@ fn claude_controlled_route(route: &Route, claude: &Path, cwd: &Path) -> Route {
     controlled
 }
 
+pub(crate) const AGY_VERSION: &str = "agy 1.5.28";
+
 const AGY: Adapter = Adapter {
     program: |route| &route.argv[0],
     snapshot_error: "cannot inspect implementation boundary; Antigravity was not started",
@@ -508,7 +510,7 @@ const AGY: Adapter = Adapter {
     ),
     web_tools_uncontrolled: Some(true),
     version: Some(VersionGate {
-        expected: "agy 1.5.24",
+        expected: AGY_VERSION,
         matches: |actual, expected| {
             actual == expected || expected.strip_prefix("agy ") == Some(actual)
         },

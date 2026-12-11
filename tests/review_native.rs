@@ -234,7 +234,7 @@ fn antigravity_routes_select_explicit_models_and_record_usage() {
         .iter()
         .filter(|route| route["argv"][0] == "agy")
         .collect();
-    assert_eq!(routes.len(), 10);
+    assert_eq!(routes.len(), 20);
     let f = Fixture::new(json!(routes));
     let agy = script(
         f.temp.path(),
@@ -304,15 +304,12 @@ esac
         "doctor",
         "--models",
         "--only",
-        "agy-gemini-3.8-flash-high-cli",
+        "agy-gemini-4-neon-high-cli",
         "--json",
     ]);
     failure(&retired);
     let retired: Value = serde_json::from_slice(&retired.stdout).unwrap();
-    assert_eq!(
-        retired["agyCli"]["missing"],
-        json!(["gemini-3.8-flash-high"])
-    );
+    assert_eq!(retired["agyCli"]["missing"], json!(["gemini-4-neon-high"]));
 
     let quota = run(&["usage", "--json"]);
     ok(&quota);

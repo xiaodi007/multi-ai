@@ -1,6 +1,6 @@
 //! doctor --updates: installed vendor CLI versions against their published latest version.
 //! Network lookups are best effort; an unknown latest version is reported, never guessed.
-use crate::{config::Config, delegate_cli};
+use crate::{config::Config, delegate_cli, implement::AGY_VERSION};
 use anyhow::Result;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -68,6 +68,24 @@ async fn latest(config: &Config, vendor: &str) -> (Option<String>, &'static str)
             "grok update --check",
         ),
         "kimi" => (kimi_cached_latest(config), "kimi 本地更新缓存"),
+        "agy" => (
+            output(
+                config,
+                "curl",
+                &[
+                    "--fail",
+                    "--silent",
+                    "--location",
+                    "--max-time",
+                    "10",
+                    "https://api.github.com/repos/google-antigravity/antigravity-cli/releases/latest",
+                ],
+            )
+            .await
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|release| semver(release["tag_name"].as_str()?)),
+            "Google Antigravity GitHub Releases",
+        ),
         _ => (None, "未知"),
     }
 }
@@ -86,6 +104,7 @@ pub async fn command(config: &Config, json_output: bool) -> Result<i32> {
         let validated = match vendor {
             "kimi" => semver(delegate_cli::KIMI_VERSION),
             "grok" => semver(delegate_cli::GROK_VERSION),
+            "agy" => semver(AGY_VERSION),
             _ => None,
         };
         let update = matches!((&installed, &latest), (Some(a), Some(b)) if a != b);

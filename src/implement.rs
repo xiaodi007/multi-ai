@@ -24,7 +24,7 @@ use std::{
 
 mod adapters;
 use adapters::Adapter;
-pub(crate) use adapters::{VersionCache, capability};
+pub(crate) use adapters::{AGY_VERSION, VersionCache, capability};
 
 #[cfg(test)]
 use adapters::controlled_route;

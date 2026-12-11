@@ -12,6 +12,7 @@ const PROBE_3: &str = include_str!("fixtures/agy/probe-3.stream.jsonl");
 const PROBE_4: &str = include_str!("fixtures/agy/probe-4.stream.jsonl");
 const PROBE_1_5_21: &str = include_str!("fixtures/agy/probe-1.5.21.stream.jsonl");
 const PROBE_1_5_24: &str = include_str!("fixtures/agy/probe-1.5.24.stream.jsonl");
+const PROBE_1_5_28: &str = include_str!("fixtures/agy/probe-1.5.28.stream.jsonl");
 const MODEL: &str = "gemini-4-hydrogen-medium";
 const ROUTE: &str = "agy-cli";
 const PREVIOUS: &str = "previous complete report";
@@ -48,7 +49,7 @@ impl Fixture {
         };
         f.write("brief.md", "Create only inside.txt and report.");
         f.write("summary.md", PREVIOUS);
-        f.fake("agy 1.5.24", false);
+        f.fake("agy 1.5.28", false);
         f
     }
 
@@ -178,9 +179,9 @@ fn write_only_probe(body: &str) -> Vec<Value> {
 
 #[test]
 fn agy_reports_command_denied_in_tool_error_without_result_denial_list() {
-    for probe in [PROBE_1_5_21, PROBE_1_5_24] {
+    for probe in [PROBE_1_5_21, PROBE_1_5_24, PROBE_1_5_28] {
         let f = Fixture::new();
-        f.fake("1.5.24", true);
+        f.fake("1.5.28", true);
         f.write("stream", probe);
         assert_ok(&f.run(ROUTE, &[]));
         let status = f.status();
@@ -209,7 +210,7 @@ fn agy_reports_command_denied_in_tool_error_without_result_denial_list() {
         })
         .collect();
     let f = Fixture::new();
-    f.fake("1.5.24", true);
+    f.fake("1.5.28", true);
     f.write("stream", &encode(ordinary_error));
     assert_ok(&f.run(ROUTE, &[]));
     assert!(f.status()["denied_actions"].is_null());
@@ -218,7 +219,7 @@ fn agy_reports_command_denied_in_tool_error_without_result_denial_list() {
 #[test]
 fn agy_uses_fixed_file_only_argv_and_attributes_writes_and_denials() {
     let f = Fixture::new();
-    f.fake("1.5.24", true);
+    f.fake("1.5.28", true);
     let mut stream = write_only_probe("fixture complete");
     for row in &mut stream {
         let step = &mut row["step_update"];
@@ -427,9 +428,9 @@ fn agy_requires_success_and_a_nonempty_final_response() {
 fn agy_capability_and_worktree_launch_share_version_gate() {
     let f = Fixture::new();
     for (version, available) in [
-        ("agy 1.5.24", true),
-        ("agy 1.5.21", false),
-        ("agy 1.5.24-beta", false),
+        ("agy 1.5.28", true),
+        ("agy 1.5.24", false),
+        ("agy 1.5.28-beta", false),
     ] {
         f.write("version", version);
         let routes = f
@@ -445,14 +446,14 @@ fn agy_capability_and_worktree_launch_share_version_gate() {
             .iter()
             .filter(|route| route["command"] == "agy" && route["family"] == "gemini")
             .collect();
-        assert_eq!(gemini.len(), 7);
+        assert_eq!(gemini.len(), 11);
         for route in gemini {
             let cap = &route["capabilities"]["delegation"];
             assert_eq!(cap["roles"], json!(["implement"]));
             assert_eq!(cap["supported"], true);
             assert_eq!(cap["available"], available, "{cap}");
             assert_eq!(cap["version"], version);
-            assert_eq!(cap["validated_version"], "agy 1.5.24");
+            assert_eq!(cap["validated_version"], "agy 1.5.28");
             assert_eq!(cap["version_validated"], available);
             assert_eq!(cap["web_tools_uncontrolled"], true);
             assert_eq!(cap["network_flag"], false);
@@ -462,7 +463,7 @@ fn agy_capability_and_worktree_launch_share_version_gate() {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|r| r["pool"] == "google-partner")
+            .filter(|r| r["command"] == "agy" && r["family"] != "gemini")
         {
             assert_eq!(route["capabilities"]["delegation"]["supported"], false);
         }
@@ -523,7 +524,7 @@ fn agy_rejects_dangerous_route_and_user_args_before_launch() {
         assert!(!f.root.join("version-calls").exists());
         assert!(!f.root.join("argv").exists());
     }
-    let partner = f.run("agy-claude-sonnet-4-6-cli", &[]);
+    let partner = f.run("agy-claude-sonnet-5-5-medium-cli", &[]);
     assert!(!partner.status.success());
     assert!(!f.root.join("argv").exists());
 }

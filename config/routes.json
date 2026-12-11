@@ -181,14 +181,14 @@
     "explicit_only": true
   },
   {
-    "id": "agy-gemini-3.8-flash-low-cli",
-    "legacy_id": "agy-gemini-3.8-flash-low",
+    "id": "agy-gemini-4-neon-low-cli",
+    "legacy_id": "agy-gemini-4-neon-low",
     "pool": "google",
     "family": "gemini",
-    "label": "Gemini 3.8 Flash Low (Antigravity CLI，Google 账户登录态)",
+    "label": "Gemini 4 Neon Low (Antigravity CLI，Google 账户登录态)",
     "agentic": true,
     "cost": "sub",
-    "rank": 12,
+    "rank": 11,
     "argv": [
       "agy",
       "-p",
@@ -196,7 +196,7 @@
       "--output-format",
       "json",
       "--model",
-      "gemini-3.8-flash-low"
+      "gemini-4-neon-low"
     ],
     "extract": "agy-json",
     "default_timeout": 2400,
@@ -205,20 +205,19 @@
         "triage",
         "extract"
       ],
-      "use_when": "适合历史同款对比、简短分类和已知格式提取。新任务优先 Hydrogen Low。",
-      "sunset": "2026-11-30"
+      "use_when": "快速筛查和提取，适合需要比 Hydrogen 更多上下文判断的任务。"
     },
     "explicit_only": true
   },
   {
-    "id": "agy-gemini-3.8-flash-medium-cli",
-    "legacy_id": "agy-gemini-3.8-flash-medium",
+    "id": "agy-gemini-4-neon-medium-cli",
+    "legacy_id": "agy-gemini-4-neon-medium",
     "pool": "google",
     "family": "gemini",
-    "label": "Gemini 3.8 Flash Medium (Antigravity CLI，Google 账户登录态)",
+    "label": "Gemini 4 Neon Medium (Antigravity CLI，Google 账户登录态)",
     "agentic": true,
     "cost": "sub",
-    "rank": 12,
+    "rank": 11,
     "argv": [
       "agy",
       "-p",
@@ -226,38 +225,7 @@
       "--output-format",
       "json",
       "--model",
-      "gemini-3.8-flash-medium"
-    ],
-    "extract": "agy-json",
-    "default_timeout": 2400,
-    "guidance": {
-      "task_types": [
-        "triage",
-        "investigate",
-        "extract"
-      ],
-      "use_when": "适合日常快速读代码、摘要和简单问题定位。新任务优先 Hydrogen Medium。",
-      "sunset": "2026-11-30"
-    },
-    "explicit_only": true
-  },
-  {
-    "id": "agy-gemini-3.8-flash-high-cli",
-    "legacy_id": "agy-gemini-3.8-flash-high",
-    "pool": "google",
-    "family": "gemini",
-    "label": "Gemini 3.8 Flash High (Antigravity CLI，Google 账户登录态)",
-    "agentic": true,
-    "cost": "sub",
-    "rank": 12,
-    "argv": [
-      "agy",
-      "-p",
-      "{prompt}",
-      "--output-format",
-      "json",
-      "--model",
-      "gemini-3.8-flash-high"
+      "gemini-4-neon-medium"
     ],
     "extract": "agy-json",
     "default_timeout": 2400,
@@ -267,17 +235,164 @@
         "walkthrough",
         "review"
       ],
-      "use_when": "原 agy-cli 模型，适合复跑历史基线和需要更多推理的日常调试。新任务优先 Hydrogen High。",
-      "sunset": "2026-11-30"
+      "use_when": "复杂代码调查、跨文件审阅和证据综合。"
     },
     "explicit_only": true
   },
   {
-    "id": "agy-claude-sonnet-4-6-cli",
-    "legacy_id": "agy-claude-sonnet-4-6",
+    "id": "agy-gemini-4-neon-high-cli",
+    "legacy_id": "agy-gemini-4-neon-high",
+    "pool": "google",
+    "family": "gemini",
+    "label": "Gemini 4 Neon High (Antigravity CLI，Google 账户登录态)",
+    "agentic": true,
+    "cost": "sub",
+    "rank": 11,
+    "argv": [
+      "agy",
+      "-p",
+      "{prompt}",
+      "--output-format",
+      "json",
+      "--model",
+      "gemini-4-neon-high"
+    ],
+    "extract": "agy-json",
+    "default_timeout": 2400,
+    "guidance": {
+      "task_types": [
+        "investigate",
+        "review",
+        "challenge"
+      ],
+      "use_when": "跨模块调试和需要主动核验反例的评审。"
+    },
+    "explicit_only": true
+  },
+  {
+    "id": "agy-gemini-4-neon-xhigh-cli",
+    "legacy_id": "agy-gemini-4-neon-xhigh",
+    "pool": "google",
+    "family": "gemini",
+    "label": "Gemini 4 Neon XHigh (Antigravity CLI，Google 账户登录态)",
+    "agentic": true,
+    "cost": "sub",
+    "rank": 11,
+    "argv": [
+      "agy",
+      "-p",
+      "{prompt}",
+      "--output-format",
+      "json",
+      "--model",
+      "gemini-4-neon-xhigh"
+    ],
+    "extract": "agy-json",
+    "default_timeout": 2400,
+    "guidance": {
+      "task_types": [
+        "challenge",
+        "review"
+      ],
+      "use_when": "难以复现的多步推理和关键约束复核。"
+    },
+    "explicit_only": true
+  },
+  {
+    "id": "agy-gemini-4-carbon-low-cli",
+    "legacy_id": "agy-gemini-4-carbon-low",
+    "pool": "google",
+    "family": "gemini",
+    "label": "Gemini 4 Carbon Low (Antigravity CLI，Google 账户登录态)",
+    "agentic": true,
+    "cost": "sub",
+    "rank": 11,
+    "argv": [
+      "agy",
+      "-p",
+      "{prompt}",
+      "--output-format",
+      "json",
+      "--model",
+      "gemini-4-carbon-low"
+    ],
+    "extract": "agy-json",
+    "default_timeout": 2400,
+    "guidance": {
+      "task_types": [
+        "investigate",
+        "walkthrough"
+      ],
+      "use_when": "结构复杂但边界清楚的代码调查。"
+    },
+    "explicit_only": true
+  },
+  {
+    "id": "agy-gemini-4-carbon-medium-cli",
+    "legacy_id": "agy-gemini-4-carbon-medium",
+    "pool": "google",
+    "family": "gemini",
+    "label": "Gemini 4 Carbon Medium (Antigravity CLI，Google 账户登录态)",
+    "agentic": true,
+    "cost": "sub",
+    "rank": 11,
+    "argv": [
+      "agy",
+      "-p",
+      "{prompt}",
+      "--output-format",
+      "json",
+      "--model",
+      "gemini-4-carbon-medium"
+    ],
+    "extract": "agy-json",
+    "default_timeout": 2400,
+    "guidance": {
+      "task_types": [
+        "investigate",
+        "walkthrough",
+        "review"
+      ],
+      "use_when": "多文件设计分析、迁移规划和架构复核。"
+    },
+    "explicit_only": true
+  },
+  {
+    "id": "agy-gemini-4-carbon-high-cli",
+    "legacy_id": "agy-gemini-4-carbon-high",
+    "pool": "google",
+    "family": "gemini",
+    "label": "Gemini 4 Carbon High (Antigravity CLI，Google 账户登录态)",
+    "agentic": true,
+    "cost": "sub",
+    "rank": 11,
+    "argv": [
+      "agy",
+      "-p",
+      "{prompt}",
+      "--output-format",
+      "json",
+      "--model",
+      "gemini-4-carbon-high"
+    ],
+    "extract": "agy-json",
+    "default_timeout": 2400,
+    "guidance": {
+      "task_types": [
+        "investigate",
+        "review",
+        "challenge"
+      ],
+      "use_when": "复杂架构取舍、跨模块约束和难查故障。"
+    },
+    "explicit_only": true
+  },
+  {
+    "id": "agy-claude-sonnet-5-5-low-cli",
+    "legacy_id": "agy-claude-sonnet-5-5-low",
     "pool": "google-partner",
     "family": "anthropic",
-    "label": "Claude Sonnet 4.6 Thinking (Antigravity CLI，Google 账户登录态)",
+    "label": "Claude Sonnet 5.5 Low (Antigravity CLI，Google 账户登录态)",
     "agentic": true,
     "cost": "sub",
     "rank": 12,
@@ -288,8 +403,37 @@
       "--output-format",
       "json",
       "--model",
-      "claude-sonnet-4-6",
-      "--dangerously-skip-permissions"
+      "claude-sonnet-5-5-low"
+    ],
+    "extract": "agy-json",
+    "default_timeout": 2400,
+    "guidance": {
+      "task_types": [
+        "triage",
+        "extract",
+        "investigate"
+      ],
+      "use_when": "快速分类、提取和定点代码调查。"
+    },
+    "explicit_only": true
+  },
+  {
+    "id": "agy-claude-sonnet-5-5-medium-cli",
+    "legacy_id": "agy-claude-sonnet-5-5-medium",
+    "pool": "google-partner",
+    "family": "anthropic",
+    "label": "Claude Sonnet 5.5 Medium (Antigravity CLI，Google 账户登录态)",
+    "agentic": true,
+    "cost": "sub",
+    "rank": 12,
+    "argv": [
+      "agy",
+      "-p",
+      "{prompt}",
+      "--output-format",
+      "json",
+      "--model",
+      "claude-sonnet-5-5-medium"
     ],
     "extract": "agy-json",
     "default_timeout": 2400,
@@ -299,17 +443,16 @@
         "investigate",
         "walkthrough"
       ],
-      "use_when": "从不同模型家族复核多文件改动、设计约束或测试覆盖。",
-      "sunset": "2026-11-30"
+      "use_when": "独立复核多文件改动、测试覆盖和设计约束。"
     },
     "explicit_only": true
   },
   {
-    "id": "agy-claude-opus-4-6-thinking-cli",
-    "legacy_id": "agy-claude-opus-4-6-thinking",
+    "id": "agy-claude-sonnet-5-5-high-cli",
+    "legacy_id": "agy-claude-sonnet-5-5-high",
     "pool": "google-partner",
     "family": "anthropic",
-    "label": "Claude Opus 4.6 Thinking (Antigravity CLI，Google 账户登录态)",
+    "label": "Claude Sonnet 5.5 High (Antigravity CLI，Google 账户登录态)",
     "agentic": true,
     "cost": "sub",
     "rank": 12,
@@ -320,8 +463,96 @@
       "--output-format",
       "json",
       "--model",
-      "claude-opus-4-6-thinking",
-      "--dangerously-skip-permissions"
+      "claude-sonnet-5-5-high"
+    ],
+    "extract": "agy-json",
+    "default_timeout": 2400,
+    "guidance": {
+      "task_types": [
+        "review",
+        "investigate",
+        "challenge"
+      ],
+      "use_when": "深入复核有状态流程和棘手的代码变更。"
+    },
+    "explicit_only": true
+  },
+  {
+    "id": "agy-claude-opus-5-5-low-cli",
+    "legacy_id": "agy-claude-opus-5-5-low",
+    "pool": "google-partner",
+    "family": "anthropic",
+    "label": "Claude Opus 5.5 Low (Antigravity CLI，Google 账户登录态)",
+    "agentic": true,
+    "cost": "sub",
+    "rank": 12,
+    "argv": [
+      "agy",
+      "-p",
+      "{prompt}",
+      "--output-format",
+      "json",
+      "--model",
+      "claude-opus-5-5-low"
+    ],
+    "extract": "agy-json",
+    "default_timeout": 2400,
+    "guidance": {
+      "task_types": [
+        "investigate",
+        "walkthrough"
+      ],
+      "use_when": "从 Claude 家族提供独立的代码调查和设计说明。"
+    },
+    "explicit_only": true
+  },
+  {
+    "id": "agy-claude-opus-5-5-medium-cli",
+    "legacy_id": "agy-claude-opus-5-5-medium",
+    "pool": "google-partner",
+    "family": "anthropic",
+    "label": "Claude Opus 5.5 Medium (Antigravity CLI，Google 账户登录态)",
+    "agentic": true,
+    "cost": "sub",
+    "rank": 12,
+    "argv": [
+      "agy",
+      "-p",
+      "{prompt}",
+      "--output-format",
+      "json",
+      "--model",
+      "claude-opus-5-5-medium"
+    ],
+    "extract": "agy-json",
+    "default_timeout": 2400,
+    "guidance": {
+      "task_types": [
+        "investigate",
+        "review",
+        "challenge"
+      ],
+      "use_when": "复杂设计审阅、长期状态追踪和架构取舍。"
+    },
+    "explicit_only": true
+  },
+  {
+    "id": "agy-claude-opus-5-5-high-cli",
+    "legacy_id": "agy-claude-opus-5-5-high",
+    "pool": "google-partner",
+    "family": "anthropic",
+    "label": "Claude Opus 5.5 High (Antigravity CLI，Google 账户登录态)",
+    "agentic": true,
+    "cost": "sub",
+    "rank": 12,
+    "argv": [
+      "agy",
+      "-p",
+      "{prompt}",
+      "--output-format",
+      "json",
+      "--model",
+      "claude-opus-5-5-high"
     ],
     "extract": "agy-json",
     "default_timeout": 2400,
@@ -330,20 +561,19 @@
         "challenge",
         "review"
       ],
-      "use_when": "适合有歧义的架构取舍、复杂业务不变量与高风险改动的独立复核。",
-      "sunset": "2026-11-30"
+      "use_when": "高风险变更、复杂不变量与难判改动的反例复核。"
     },
     "explicit_only": true
   },
   {
-    "id": "agy-gpt-oss-120b-medium-cli",
-    "legacy_id": "agy-gpt-oss-120b-medium",
-    "pool": "google-partner",
-    "family": "openai",
-    "label": "GPT-OSS 120B Medium (Antigravity CLI，Google 账户登录态)",
+    "id": "agy-gemini-pro-orchestrator-neon-cli",
+    "legacy_id": "agy-gemini-pro-orchestrator-neon",
+    "pool": "google",
+    "family": "mixed",
+    "label": "Orchestrator (Neon) (Antigravity CLI，Google 账户登录态)",
     "agentic": true,
     "cost": "sub",
-    "rank": 12,
+    "rank": 11,
     "argv": [
       "agy",
       "-p",
@@ -351,19 +581,74 @@
       "--output-format",
       "json",
       "--model",
-      "gpt-oss-120b-medium",
-      "--dangerously-skip-permissions"
+      "gemini-pro-orchestrator-neon"
     ],
     "extract": "agy-json",
     "default_timeout": 2400,
     "guidance": {
       "task_types": [
-        "extract",
-        "triage",
-        "challenge"
+        "investigate",
+        "walkthrough"
       ],
-      "use_when": "适合纯文本结构化提取、明确规则分类或补一份独立推理意见。",
-      "sunset": "2026-11-30"
+      "use_when": "显式选择 Antigravity 的规划器与执行器组合，适合跨文件任务拆解。"
+    },
+    "explicit_only": true
+  },
+  {
+    "id": "agy-gemini-pro-orchestrator-cli",
+    "legacy_id": "agy-gemini-pro-orchestrator",
+    "pool": "google",
+    "family": "mixed",
+    "label": "Orchestrator (Carbon) (Antigravity CLI，Google 账户登录态)",
+    "agentic": true,
+    "cost": "sub",
+    "rank": 11,
+    "argv": [
+      "agy",
+      "-p",
+      "{prompt}",
+      "--output-format",
+      "json",
+      "--model",
+      "gemini-pro-orchestrator"
+    ],
+    "extract": "agy-json",
+    "default_timeout": 2400,
+    "guidance": {
+      "task_types": [
+        "investigate",
+        "walkthrough"
+      ],
+      "use_when": "显式选择 Antigravity 的规划器与执行器组合，适合跨文件任务拆解。"
+    },
+    "explicit_only": true
+  },
+  {
+    "id": "agy-gemini-pro-orchestrator-argon-cli",
+    "legacy_id": "agy-gemini-pro-orchestrator-argon",
+    "pool": "google",
+    "family": "mixed",
+    "label": "Orchestrator (Argon) (Antigravity CLI，Google 账户登录态)",
+    "agentic": true,
+    "cost": "sub",
+    "rank": 11,
+    "argv": [
+      "agy",
+      "-p",
+      "{prompt}",
+      "--output-format",
+      "json",
+      "--model",
+      "gemini-pro-orchestrator-argon"
+    ],
+    "extract": "agy-json",
+    "default_timeout": 2400,
+    "guidance": {
+      "task_types": [
+        "investigate",
+        "walkthrough"
+      ],
+      "use_when": "显式选择 Antigravity 的规划器与执行器组合，适合跨文件任务拆解。"
     },
     "explicit_only": true
   },

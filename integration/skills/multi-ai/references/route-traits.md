@@ -1,6 +1,6 @@
 # Model selection and route measurements
 
-## 2026-11-28 模型选用指南
+## 模型选用指南
 
 `routes --task-type X --json` 返回配置中的用途建议。按授权、能力、额度池和模型家族筛选，用当前身份的 `scorecard` 复核历史表现。下表的任务匹配是基于官方定位的起选建议。账户短请求只验证通路连通和模型选择。
 
@@ -10,14 +10,13 @@
 | `agy-gemini-4-hydrogen-low-cli` | 快速定位、简单分类、固定格式提取 |
 | `agy-gemini-4-hydrogen-high-cli` | 跨文件复核、有状态流程和多步骤调试 |
 | `agy-gemini-4-hydrogen-xhigh-cli` | 复杂依赖、难查的根因、复核业务不变量和找反例 |
-| `agy-gemini-3.8-flash-low-cli` | 历史同款快筛、简短提取 |
-| `agy-gemini-3.8-flash-medium-cli` | 历史同款日常读代码、摘要和定位 |
-| `agy-gemini-3.8-flash-high-cli` | 原默认模型，复跑历史对照或做需要较多推理的调试 |
-| `agy-claude-sonnet-4-6-cli` | 以另一家族复核多文件改动、测试覆盖或设计约束 |
-| `agy-claude-opus-4-6-thinking-cli` | 对复杂设计、长期状态和难判的改动查找反例 |
-| `agy-gpt-oss-120b-medium-cli` | 纯文本分类、结构化提取或补一份独立推理 |
+| `agy-gemini-4-neon-medium-cli`、`agy-gemini-4-neon-high-cli` | 复杂代码调查、跨文件复核和证据综合。难题可选 XHigh |
+| `agy-gemini-4-carbon-medium-cli`、`agy-gemini-4-carbon-high-cli` | 跨模块架构取舍、迁移规划和疑难故障 |
+| `agy-claude-sonnet-5-5-medium-cli` | 独立复核多文件改动、测试覆盖或设计约束 |
+| `agy-claude-opus-5-5-high-cli` | 对复杂设计、长期状态和难判的改动查找反例 |
+| `agy-gemini-pro-orchestrator-neon-cli`、`agy-gemini-pro-orchestrator-cli`、`agy-gemini-pro-orchestrator-argon-cli` | 显式选规划器与执行器组合进行跨文件任务拆解 |
 
-Google 将 Hydrogen 用作快速执行模型，并用思考档位调节深度。上表的 Flash 3.8、Claude 4.6 和 GPT-OSS 路线计划于 2026-11-30 从 Antigravity 下线。复跑前用 `doctor --models --only ROUTE` 核对。Google 账上有两个额度组，Gemini 路线共用 `google`，Claude/GPT 路线共用 `google-partner`，后者的模型家族仍分别是 Anthropic 和 OpenAI。[Google Antigravity](https://antigravity.google/docs/models) · [Anthropic 模型](https://www.anthropic.com/news/models) · [GPT-OSS 模型卡](https://deploymentsafety.openai.com/gpt-oss/architecture)
+通路按 2026-12-11 的账号模型列表更新。Flash 3.8、Claude 4.6 和 GPT-OSS 120B 已移出默认配置。Gemini 与 Orchestrator 使用 `google` 额度组，Claude 5.5 使用 `google-partner`。Orchestrator 的执行模型由 Antigravity 的编排配置决定，受控实施使用直接 Gemini 通路。 [Google Antigravity](https://antigravity.google/docs/models)
 
 | 其他 CLI 通路 | 适合的任务 |
 |---|---|
@@ -110,7 +109,7 @@ Implementation update on 2026-10-18 (offline, no new model measurements): native
 
 ## 实施结果
 
-Gemini 写代码用显式授权的 `delegate implement agy-cli`（或其它 agy Gemini 路由），不要用 `run` 当成受控实施。`routes --json` / `doctor` 显示实施可用性和已验收的 agy 版本。Antigravity 上的 Claude/GPT 路由不参与实施。此适配器只改文件，不执行命令，验证由宿主跑；拒绝 --network，但服务端联网工具不可控。看到 `attribution=partial`、`denied_actions` 或 `boundary_signals`，先核对工具证据再采用改动，不把空正文或失败结果当成完成。没有新增模型质量测量。
+Gemini 写代码用显式授权的 `delegate implement agy-cli` 或其它直接 Gemini 通路。`routes --json` 和 `doctor` 显示实施能力和已验收的 agy 版本。此适配器只改文件，终端命令由宿主执行。它拒绝 `--network`，服务端联网工具仍由 Antigravity 控制。看到 `attribution=partial`、`denied_actions` 或 `boundary_signals` 时，核对工具事件再采用改动。
 
 implement 默认类型不必重复传参。派活后先检查 attribution、boundary_warnings、summary_kind；快照警告只表示观测到外部变化，不能仅凭快照归因给实施方。完整归因越界诊断报告仍可 feedback，执行失败/partial 不算完整报告。
 
