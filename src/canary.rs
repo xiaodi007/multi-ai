@@ -183,13 +183,13 @@ pub(crate) struct FindingScope {
 }
 
 impl FindingScope {
-    pub(crate) fn verdict_text(&self) -> &str {
+    pub(crate) fn prose(&self) -> &str {
         self.prose.as_deref().unwrap_or(&self.text)
     }
 
     fn push_line(&mut self, line: &str, start: usize, fenced: bool) {
-        // Keep fenced evidence available for citations and excerpts, but exclude
-        // it from the author's verdict. Only copy text when a fence is present.
+        // Preserve fenced evidence for line references and excerpts.
+        // Only copy text when a fence is present.
         if fenced {
             self.prose.get_or_insert_with(|| self.text.clone());
         } else if let Some(prose) = &mut self.prose {
@@ -304,7 +304,7 @@ pub(crate) fn finding_scopes(report: &str, preserve_headings: bool) -> Vec<Findi
             after_blank = true;
             // A labelled Markdown heading owns its following paragraphs and evidence lists.
             if !verdict_context
-                && (positive(scope.verdict_text()).is_none() || locations.is_match(&scope.text))
+                && (positive(scope.prose()).is_none() || locations.is_match(&scope.text))
                 && !scope.text.is_empty()
             {
                 scopes.push(std::mem::take(&mut scope));

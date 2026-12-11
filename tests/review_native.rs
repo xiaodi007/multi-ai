@@ -1872,29 +1872,39 @@ fn handoff_show_keeps_fenced_reproduction_and_trailing_evidence_together() {
     )]));
     let cases = [
         (
+            "src/log.rs:10",
             "检查日志 src/log.rs:10。\r\n```text\r\nCONFIRMED\r\n```",
             Value::Null,
         ),
         (
+            "src/cli.rs:578",
             "### [P1] 执行顺序\r\n\r\n复现脚本：\r\n````sh\r\n# 模拟并发修改🧪\r\n```\r\n| ignored separator\r\n\r\nREFUTED\r\n./run.sh\r\n````\r\n\r\n问题位于 src/cli.rs:578，需在取锁后执行。",
             json!(true),
         ),
         (
-            "### [P1] 验证状态\r\n\r\nsrc/verify.rs:30 下例包含标题符号。\r\n~~~sh\r\n## 模拟输出\r\nCONFIRMED\r\n| 记录 |\r\n~~~~\r\n\r\n判定：REFUTED",
+            "src/verify.rs:30",
+            "### [P1] 验证状态\r\n\r\n下例包含标题符号。\r\n~~~sh\r\n## 模拟输出\r\nsrc/verify.rs:30\r\nCONFIRMED\r\n| 记录 |\r\n~~~~\r\n\r\n判定：REFUTED",
             json!(false),
         ),
         (
+            "src/actual.rs",
+            "### [P1] 原文中的文件引用\r\n\r\n````text\r\n`src/sample.rs`\r\n```\r\n````\r\n\r\n证据见 `src/actual.rs`。",
+            json!(true),
+        ),
+        (
+            "src/cli.rs:900",
             "### [P1] 残缺围栏 src/cli.rs:900\r\n~~~sh\r\nsome output",
             json!(true),
         ),
         (
+            "src/config.rs:70",
             "### [P1] 残缺围栏后的独立发现 src/config.rs:70",
             json!(true),
         ),
     ];
     let report = cases
         .each_ref()
-        .map(|(excerpt, _)| *excerpt)
+        .map(|(_, excerpt, _)| *excerpt)
         .join("\r\n\r\n");
     fs::write(f.cwd.join("report.md"), report).unwrap();
     let review = f.run(&[
@@ -1915,9 +1925,10 @@ fn handoff_show_keeps_fenced_reproduction_and_trailing_evidence_together() {
     let rows = index["rows"].as_array().unwrap();
     assert_eq!(rows.len(), cases.len());
     assert_eq!(index["unaligned"], json!([]));
-    for (expected, verdict) in cases {
+    for (location, expected, verdict) in cases {
         let title = expected.lines().next().unwrap();
         let row = rows.iter().find(|row| row["summary"] == title).unwrap();
+        assert_eq!(row["location"], location, "{title}");
         assert_eq!(row["verdicts"]["fixture"], verdict, "{title}");
         let out = f.run(&[
             "handoff",

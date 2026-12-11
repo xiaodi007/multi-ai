@@ -230,14 +230,15 @@ pub(crate) fn align_reports(
                 });
             }
             let scope = parsed.text.as_str();
+            let prose = parsed.prose();
             let heading = scope
                 .lines()
                 .next()
                 .filter(|_| handoff)
                 .and_then(canary::review_heading_label);
             let verdict = match heading {
-                Some(label) => canary::review_heading_verdict(parsed.verdict_text(), label),
-                None => canary::positive(parsed.verdict_text()),
+                Some(label) => canary::review_heading_verdict(prose, label),
+                None => canary::positive(prose),
             };
             let summary = summary(scope, if handoff { 200 } else { 120 });
             let mut located = false;
@@ -273,8 +274,8 @@ pub(crate) fn align_reports(
                 });
             }
             if handoff && !located && (verdict.is_some() || heading.is_some()) {
-                // Backticks distinguish a deliberate file citation from ordinary prose.
-                for token in scope.split('`').skip(1).step_by(2) {
+                // File-only citations use inline backticks outside fenced examples.
+                for token in prose.split('`').skip(1).step_by(2) {
                     if let Some(path) = file_reference(token)
                         && seen.insert((path.clone(), 0))
                     {
