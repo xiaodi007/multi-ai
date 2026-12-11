@@ -296,7 +296,7 @@ multi-ai stats --json
 
 每个额度池默认并发 2，清单或重复的 `--pool-limit POOL=N` 可覆盖。首选与备选均须明确列入清单，API 任务用 `text_ready: true` 声明 prompt 已含全部材料。quota 立即切到备选，池冷却期间后续任务跳过该池；5 小时用量错误在未提供重置时刻时保守冷却 5 小时。rate-limit（包括 429 code 1302）先按指数退避重试，CLI 默认额外重试 2 次、初始延迟 500 毫秒；原生 API 使用其已有重试机制，初始延迟 1000 毫秒，`--rate-limit-retries` 可覆盖次数，`--retry-delay-ms` 仅控制 CLI。重试、退避和备援共用每项的秒单位 `--timeout`；排队等待首个额度池不消耗预算。其他失败保留独立状态，退出码非零不妨碍其余任务完成。取消整个批次会停止排队任务并清理正在运行的 CLI 进程组，不再启动备援或新任务。
 
-`--preflight` 会先校验全部任务的输出路径，在输出目录锁内检查可恢复缓存，再对未命中任务涉及的通路（含备选）各发一次极短探针（单独记为 `preflight` 运行，`--preflight-timeout` 默认 90 秒）。探针结果为 `model`、`auth`、`quota`、`cooldown`、`capacity`、`error`、`empty` 的通路本批跳过：有备选的任务直接从备选开始，`route_attempts` 首项带 `preflight: true` 记录跳过原因；没有可用通路的任务不发调用，以探针状态结束（`model_calls=0`）。`timeout`、`transport`、`rate_limit` 可能是暂时的，不剔除。长任务批次、无人值守或刚换模型 id 后建议打开。
+`--preflight` 先校验全部任务的输出路径，在输出目录锁内检查可恢复缓存，再对未命中任务涉及的通路（含备选）各发一次短探针。探针单独记为 `preflight` 运行，`--preflight-timeout` 默认 90 秒。结果为 `model`、`auth`、`quota`、`cooldown`、`error`、`empty` 的通路本批跳过，`route_attempts` 用 `preflight: true` 记录原因。没有可用通路的任务以探针状态结束（`model_calls=0`）。`timeout`、`transport`、`rate_limit` 和 `capacity` 保留在任务路径中。`capacity` 另记在 `dispatch.json` 的 `preflight_warnings` 中，由任务在自身时限内退避及尝试备选。
 
 `--resume` 继续使用完整身份和正文哈希校验；成功备选也能直接恢复，未知模型身份仍重新执行。非 Git 任务用清单的 `source_id` 或全局 `--source-id` 标识真实材料版本。修改输入、模型、代码或策略身份后会重新请求，不保证“只看 id 跳过”。失败不替换上一份完整正文，须结合本轮 status 阅读。
 

@@ -427,6 +427,159 @@ fn preflight_fixture() -> tempfile::TempDir {
     temp
 }
 
+fn preflight_calls(root: &Path, name: &str) -> Vec<String> {
+    fs::read_to_string(root.join(name))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn transient_preflight_capacity_allows_all_jobs_without_cooling_the_pool() {
+    let temp = preflight_fixture();
+    let root = temp.path();
+    fs::write(
+        root.join("fake.sh"),
+        format!(
+            "if [ ! -f '{calls}' ]; then\n  echo probe >> '{calls}'\n  echo 'server is busy' >&2\n  exit 1\nfi\necho job >> '{calls}'\nprintf 'fixture report'\n",
+            calls = root.join("calls").display()
+        ),
+    )
+    .unwrap();
+    let jobs = (0..4)
+        .map(|n| json!({"id":format!("j{n}"),"prompt_file":"prompt","cwd":".","route":"fixture"}))
+        .collect::<Vec<_>>();
+    fs::write(root.join("jobs.json"), json!({"jobs":jobs}).to_string()).unwrap();
+
+    let out = run(root, &["--preflight"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(stdout["results"].as_array().unwrap().len(), 4);
+    for job in stdout["results"].as_array().unwrap() {
+        assert_eq!(job["status"], "ok", "{job}");
+        assert_ne!(job["model_calls"].as_u64(), Some(0), "{job}");
+        // A successful CLI invocation does not report its internal model-call count.
+        assert_eq!(job["attempts"][0]["response"]["exitCode"], 0, "{job}");
+        assert_eq!(job["route_attempts"].as_array().unwrap().len(), 1);
+    }
+    assert!(stdout.get("preflight_warnings").is_none());
+    let status: Value =
+        serde_json::from_slice(&fs::read(root.join("out/dispatch.json")).unwrap()).unwrap();
+    assert_eq!(
+        status["preflight_warnings"],
+        json!([{"route":"fixture","pool":"fixture","status":"capacity"}])
+    );
+    assert_eq!(
+        preflight_calls(root, "calls"),
+        ["probe", "job", "job", "job", "job"]
+    );
+    assert!(!root.join("state/review/state.json").exists());
+}
+
+#[test]
+fn persistent_preflight_capacity_retries_in_the_job_then_uses_same_pool_fallback() {
+    let temp = preflight_fixture();
+    let root = temp.path();
+    let calls = root.join("calls");
+    fs::write(
+        root.join("fake.sh"),
+        format!(
+            "echo primary >> '{}'; echo 'server is busy' >&2; exit 1\n",
+            calls.display()
+        ),
+    )
+    .unwrap();
+    let backup = root.join("backup.sh");
+    fs::write(
+        &backup,
+        format!(
+            "echo backup >> '{}'; printf 'fallback report'\n",
+            calls.display()
+        ),
+    )
+    .unwrap();
+    let config = root.join("config/routes.json");
+    let mut routes: Vec<Value> = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    let mut fallback = routes[0].clone();
+    fallback["id"] = json!("backup");
+    fallback["legacy_id"] = json!("backup");
+    fallback["argv"] = json!(["/bin/sh", backup]);
+    routes.push(fallback);
+    fs::write(config, serde_json::to_vec(&routes).unwrap()).unwrap();
+    fs::write(
+        root.join("jobs.json"),
+        json!({"jobs":[{"id":"a","prompt_file":"prompt","cwd":".","route":"fixture","fallback":["backup"]}]}).to_string(),
+    )
+    .unwrap();
+
+    let out = run(
+        root,
+        &[
+            "--preflight",
+            "--rate-limit-retries",
+            "1",
+            "--retry-delay-ms",
+            "1",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let job = &stdout["results"][0];
+    assert_eq!(job["status"], "ok", "{job}");
+    assert_eq!(job["route"], "backup", "{job}");
+    assert_eq!(job["route_attempts"][0]["status"], "capacity", "{job}");
+    assert!(job["route_attempts"][0].get("preflight").is_none(), "{job}");
+    assert_eq!(job["route_attempts"][1]["route"], "backup", "{job}");
+    let calls = preflight_calls(root, "calls");
+    assert_eq!(calls.len(), 5, "{calls:?}");
+    assert!(calls[..2].iter().any(|call| call == "primary"), "{calls:?}");
+    assert!(calls[..2].iter().any(|call| call == "backup"), "{calls:?}");
+    assert_eq!(calls[2..], ["primary", "primary", "backup"]);
+    assert!(!root.join("state/review/state.json").exists());
+}
+
+#[test]
+fn preflight_still_skips_other_existing_fatal_statuses() {
+    for (status, command) in [
+        ("auth", "echo '401 Unauthorized' >&2; exit 1"),
+        ("quota", "echo '429 quota exhausted' >&2; exit 1"),
+        ("model", "echo 'model_not_found' >&2; exit 1"),
+        ("empty", "exit 0"),
+        ("error", "echo 'fixture failure' >&2; exit 1"),
+    ] {
+        let temp = preflight_fixture();
+        let root = temp.path();
+        fs::write(
+            root.join("fake.sh"),
+            format!(
+                "echo probe >> '{}'; {command}\n",
+                root.join("calls").display()
+            ),
+        )
+        .unwrap();
+        let out = run(root, &["--preflight"]);
+        assert!(!out.status.success(), "{status}");
+        let stdout: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let job = &stdout["results"][0];
+        assert_eq!(job["status"], status, "{job}");
+        assert_eq!(job["preflight"], true, "{job}");
+        assert_eq!(job["model_calls"], 0, "{job}");
+        assert_eq!(preflight_calls(root, "calls"), ["probe"]);
+        let dispatch: Value =
+            serde_json::from_slice(&fs::read(root.join("out/dispatch.json")).unwrap()).unwrap();
+        assert!(dispatch.get("preflight_warnings").is_none(), "{dispatch}");
+    }
+}
+
 #[test]
 fn preflight_skips_all_cached_jobs() {
     let temp = preflight_fixture();

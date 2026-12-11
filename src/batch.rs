@@ -69,7 +69,7 @@ pub(crate) fn preflight_failure(result: &Value) -> Option<Value> {
 }
 /// One tiny call per distinct route before any job, so a dead route (rejected model id,
 /// arrears, logged out) is skipped instead of failing minutes into each job.
-async fn preflight(config: &Config, ids: &[String], args: &Args) -> Result<HashMap<String, Value>> {
+async fn preflight(config: &Config, ids: &[String], args: &Args) -> Result<Preflight> {
     let routes = ids
         .iter()
         .map(|id| config.route(id, false))
@@ -88,21 +88,37 @@ async fn preflight(config: &Config, ids: &[String], args: &Args) -> Result<HashM
         .iter()
         .map(|r| review::run_one(config, r, &probe, PREFLIGHT_PROMPT, &ctx, false))
         .collect();
-    let mut failed = HashMap::new();
+    let mut outcome = Preflight::default();
     while let Some(result) = pending.next().await {
-        if let Some(result) = preflight_failure(&result?) {
+        let result = result?;
+        if result["status"] == "capacity" {
+            // Let the job own backoff and fallback. Implementation probes still use
+            // the shared failure classifier to decide whether to open a worktree.
+            outcome.warnings.push(json!({
+                "route":result["route"],"pool":result["pool"],"status":"capacity"
+            }));
+        } else if let Some(result) = preflight_failure(&result) {
             let route = result["route"].as_str().unwrap_or("-").to_owned();
             eprintln!(
                 "preflight: skip {route} for this batch: {} {}",
                 result["status"].as_str().unwrap_or("error"),
                 result["error"].as_str().unwrap_or("")
             );
-            failed.insert(route, result);
+            outcome.unavailable.insert(route, result);
         }
     }
     drop(pending);
     ctx.finish(0)?;
-    Ok(failed)
+    outcome
+        .warnings
+        .sort_unstable_by(|a, b| a["route"].as_str().cmp(&b["route"].as_str()));
+    Ok(outcome)
+}
+
+#[derive(Default)]
+struct Preflight {
+    unavailable: HashMap<String, Value>,
+    warnings: Vec<Value>,
 }
 /// Pre-filled `feedback --batch` TSV: one row per job with a bound report, so recording
 /// host verdicts is filling numbers instead of looking up run/attempt ids.
@@ -382,13 +398,16 @@ pub async fn command(config: &Config, args: &Args) -> Result<i32> {
         }
         pending_work.push((child, job, options, prompt, budget, restored));
     }
-    let unavailable = if probe_routes.is_empty() {
-        HashMap::new()
+    let Preflight {
+        unavailable,
+        warnings,
+    } = if probe_routes.is_empty() {
+        Preflight::default()
     } else {
         tokio::select! {
             biased;
-            _ = interrupt.recv() => { cancel_tx.send_replace(true); HashMap::new() }
-            _ = terminate.recv() => { cancel_tx.send_replace(true); HashMap::new() }
+            _ = interrupt.recv() => { cancel_tx.send_replace(true); Preflight::default() }
+            _ = terminate.recv() => { cancel_tx.send_replace(true); Preflight::default() }
             result = preflight(config, &probe_routes, args) => result?,
         }
     };
@@ -546,7 +565,11 @@ pub async fn command(config: &Config, args: &Args) -> Result<i32> {
     } else {
         "incomplete"
     };
-    ctx.save_status(json!({"status":status,"complete":complete,"results":results}))?;
+    let mut dispatch = json!({"status":status,"complete":complete,"results":results});
+    if !warnings.is_empty() {
+        dispatch["preflight_warnings"] = json!(warnings);
+    }
+    ctx.save_status(dispatch)?;
     write_verdict_template(&ctx, &results)?;
     let rc = i32::from(!complete);
     ctx.finish(rc)?;
