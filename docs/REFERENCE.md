@@ -272,6 +272,27 @@ multi-ai feedback --batch reviews/runs/RUN_UUID/reports --from reviewed.tsv
 `pack` 的文件顺序由材料清单排序固定，原生 API 材料委派在有序源码之后附任务。
 上述顺序为供应商前缀缓存创造条件，实际命中与 token 降幅由供应商 usage 和同题对照验证。
 
+### Keel 冻结评审离线回放
+
+从仓库根目录执行。若没有私有冻结包，省略 `--frozen` 即可单独运行四个合成用例。
+
+```sh
+cargo build --locked --offline
+python3 scripts/benchmarks/keel_review_replay.py --binary target/debug/multi-ai \
+  --frozen /path/to/private/corpus/frozen
+```
+
+脚本锁定首轮私有 Keel 冻结包的校验和清单，逐文件核验哈希。在 1536、4096、16384
+字节预算下按 ID 检查原文、偏移和截断元数据，并在临时副本验证等长单字节篡改会被拒绝。
+脚本另用本地 `cat` 路线把原报告交给当前解析器重跑，核对两席原文字节并输出新的索引统计。
+原报告留在私有目录。截断数、重新解析的条数和分歧数只记录观测值。
+
+合成对照保护明确的正反判定和不可消歧的短文件名。另两例分别要求普通语句中的 `false`
+和「确认」不产生缺陷极性，以及同簇已有可核验全路径时保留该路径。
+默认退出码 0 表示硬核验和对照通过，仍需查看 JSON 的 `targets`。启用
+`--strict-candidates` 后，只要一个目标未达即返回 2。硬核验失败返回 1。
+整个回放在临时目录使用本地假适配器，不调用真实模型或读取用户凭据。
+
 ## 批量调度与本地统计
 
 `batch` 读取 JSON 清单，路径相对清单所在目录。任务 id 只用字母、数字、下划线和短横线且不可重复；每项生成独立的 `<id>.md`、`<id>.md.status.json` 与缓存。所有输出先取整目录锁，冲突在模型调用前失败。
