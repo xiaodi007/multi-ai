@@ -179,10 +179,25 @@ pub(crate) fn review_heading_verdict(scope: &str, label: &str) -> Option<bool> {
 pub(crate) struct FindingScope {
     pub text: String,
     pub span: Range<usize>,
+    prose: Option<String>,
 }
 
 impl FindingScope {
-    fn push_line(&mut self, line: &str, start: usize) {
+    pub(crate) fn verdict_text(&self) -> &str {
+        self.prose.as_deref().unwrap_or(&self.text)
+    }
+
+    fn push_line(&mut self, line: &str, start: usize, fenced: bool) {
+        // Keep fenced evidence available for citations and excerpts, but exclude
+        // it from the author's verdict. Only copy text when a fence is present.
+        if fenced {
+            self.prose.get_or_insert_with(|| self.text.clone());
+        } else if let Some(prose) = &mut self.prose {
+            if !prose.is_empty() {
+                prose.push('\n');
+            }
+            prose.push_str(line);
+        }
         if self.text.is_empty() {
             self.span.start = start;
         } else {
@@ -251,7 +266,7 @@ pub(crate) fn finding_scopes(report: &str, preserve_headings: bool) -> Vec<Findi
             .map_or(raw, |line| line.strip_suffix('\r').unwrap_or(line));
         let end = start + line.len();
         if let Some((marker, width)) = fence {
-            scope.push_line(line, start);
+            scope.push_line(line, start, true);
             if fence_line(line).is_some_and(|(closer, len, tail)| {
                 marker == closer && len >= width && tail.trim().is_empty()
             }) {
@@ -262,7 +277,7 @@ pub(crate) fn finding_scopes(report: &str, preserve_headings: bool) -> Vec<Findi
         if openers.get(index) == Some(&true) {
             let (marker, width, _) = fence_line(line).unwrap();
             fence = Some((marker, width));
-            scope.push_line(line, start);
+            scope.push_line(line, start, true);
             after_blank = false;
             continue;
         }
@@ -277,6 +292,7 @@ pub(crate) fn finding_scopes(report: &str, preserve_headings: bool) -> Vec<Findi
             scopes.push(FindingScope {
                 text: line.to_owned(),
                 span: start..end,
+                prose: None,
             });
             verdict_context = false;
             heading_depth = None;
@@ -288,7 +304,7 @@ pub(crate) fn finding_scopes(report: &str, preserve_headings: bool) -> Vec<Findi
             after_blank = true;
             // A labelled Markdown heading owns its following paragraphs and evidence lists.
             if !verdict_context
-                && (positive(&scope.text).is_none() || locations.is_match(&scope.text))
+                && (positive(scope.verdict_text()).is_none() || locations.is_match(&scope.text))
                 && !scope.text.is_empty()
             {
                 scopes.push(std::mem::take(&mut scope));
@@ -348,7 +364,7 @@ pub(crate) fn finding_scopes(report: &str, preserve_headings: bool) -> Vec<Findi
         } else if (depth.is_some() || numbered.is_match(line)) && verdict.is_some() {
             verdict_context = true;
         }
-        scope.push_line(line, start);
+        scope.push_line(line, start, false);
     }
     if !scope.text.is_empty() {
         scopes.push(scope);

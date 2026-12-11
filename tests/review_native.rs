@@ -1871,12 +1871,32 @@ fn handoff_show_keeps_fenced_reproduction_and_trailing_evidence_together() {
         "fixture", "wallet", 1, &response, "stdout"
     )]));
     let cases = [
-        "### [P1] 执行顺序\r\n\r\n复现脚本：\r\n````sh\r\n# 模拟并发修改🧪\r\n```\r\n| ignored separator\r\n\r\n./run.sh\r\n````\r\n\r\n问题位于 src/cli.rs:578，需在取锁后执行。",
-        "### [P1] 验证状态\r\n\r\nsrc/verify.rs:30 下例包含标题符号。\r\n~~~sh\r\n## 模拟输出\r\n| 记录 |\r\n~~~~\r\n\r\n复现的结果仍需核对。",
-        "### [P1] 残缺围栏 src/cli.rs:900\r\n~~~sh\r\nsome output",
-        "### [P1] 残缺围栏后的独立发现 src/config.rs:70",
+        (
+            "检查日志 src/log.rs:10。\r\n```text\r\nCONFIRMED\r\n```",
+            Value::Null,
+        ),
+        (
+            "### [P1] 执行顺序\r\n\r\n复现脚本：\r\n````sh\r\n# 模拟并发修改🧪\r\n```\r\n| ignored separator\r\n\r\nREFUTED\r\n./run.sh\r\n````\r\n\r\n问题位于 src/cli.rs:578，需在取锁后执行。",
+            json!(true),
+        ),
+        (
+            "### [P1] 验证状态\r\n\r\nsrc/verify.rs:30 下例包含标题符号。\r\n~~~sh\r\n## 模拟输出\r\nCONFIRMED\r\n| 记录 |\r\n~~~~\r\n\r\n判定：REFUTED",
+            json!(false),
+        ),
+        (
+            "### [P1] 残缺围栏 src/cli.rs:900\r\n~~~sh\r\nsome output",
+            json!(true),
+        ),
+        (
+            "### [P1] 残缺围栏后的独立发现 src/config.rs:70",
+            json!(true),
+        ),
     ];
-    fs::write(f.cwd.join("report.md"), cases.join("\r\n\r\n")).unwrap();
+    let report = cases
+        .each_ref()
+        .map(|(excerpt, _)| *excerpt)
+        .join("\r\n\r\n");
+    fs::write(f.cwd.join("report.md"), report).unwrap();
     let review = f.run(&[
         "review",
         "case",
@@ -1895,9 +1915,10 @@ fn handoff_show_keeps_fenced_reproduction_and_trailing_evidence_together() {
     let rows = index["rows"].as_array().unwrap();
     assert_eq!(rows.len(), cases.len());
     assert_eq!(index["unaligned"], json!([]));
-    for expected in cases {
+    for (expected, verdict) in cases {
         let title = expected.lines().next().unwrap();
         let row = rows.iter().find(|row| row["summary"] == title).unwrap();
+        assert_eq!(row["verdicts"]["fixture"], verdict, "{title}");
         let out = f.run(&[
             "handoff",
             "show",

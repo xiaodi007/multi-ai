@@ -229,20 +229,20 @@ pub(crate) fn align_reports(
                     byte_end: parsed.span.end,
                 });
             }
-            let scope = parsed.text;
+            let scope = parsed.text.as_str();
             let heading = scope
                 .lines()
                 .next()
                 .filter(|_| handoff)
                 .and_then(canary::review_heading_label);
             let verdict = match heading {
-                Some(label) => canary::review_heading_verdict(&scope, label),
-                None => canary::positive(&scope),
+                Some(label) => canary::review_heading_verdict(parsed.verdict_text(), label),
+                None => canary::positive(parsed.verdict_text()),
             };
-            let summary = summary(&scope, if handoff { 200 } else { 120 });
+            let summary = summary(scope, if handoff { 200 } else { 120 });
             let mut located = false;
             let mut seen = BTreeSet::new();
-            for capture in canary::LOCATIONS.captures_iter(&scope) {
+            for capture in canary::LOCATIONS.captures_iter(scope) {
                 let Ok(line) = capture["line"].parse::<u64>() else {
                     continue;
                 };
