@@ -388,6 +388,7 @@ fn find_executable(command: &str, config: &Config) -> Option<PathBuf> {
         .find(|p| p.is_file() && fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0))
 }
 fn doctor(config: &Config, args: &Args) -> Result<i32> {
+    let audit = config.routes_audit()?;
     let mut rows = Vec::new();
     let mut versions = crate::implement::VersionCache::default();
     let only = args.all("only");
@@ -445,15 +446,38 @@ fn doctor(config: &Config, args: &Args) -> Result<i32> {
                 })
             })
             .collect();
-        let value = json!({"offline":true,"unavailable":rows.len() - ready.len(),"routes":ready});
+        let value = json!({
+            "offline":true,"unavailable":rows.len() - ready.len(),"routes":ready,
+            "config_audit":{
+                "routes_source":audit.routes_source,
+                "shadowed":audit.shadowed_builtin_ids.len(),
+                "non_builtin":audit.non_builtin_ids.len(),
+                "modified":audit.modified_builtin_ids.len(),
+            },
+        });
         return runtime::stdout_line(format_args!("{value}")).map(|_| 0);
     }
     let warnings = version_warnings(&rows);
     for warning in &warnings {
         eprintln!("⚠️  {warning}");
     }
+    if !args.has("json") {
+        eprintln!("路由配置来源：{}", audit.routes_source);
+        for (label, ids) in [
+            ("被遮蔽的内置通路", &audit.shadowed_builtin_ids),
+            ("本地独有通路", &audit.non_builtin_ids),
+            (
+                "执行或选路配置有变化的内置通路",
+                &audit.modified_builtin_ids,
+            ),
+        ] {
+            if !ids.is_empty() {
+                eprintln!("{label}：{}", ids.join(", "));
+            }
+        }
+    }
     let value = json!({"engine":"multi-ai-rust","version":env!("CARGO_PKG_VERSION"),"platform":format!("{}-{}",std::env::consts::OS,std::env::consts::ARCH),
-        "offline":true,"python_node_required":false,"warnings":warnings,"routes":rows});
+        "offline":true,"python_node_required":false,"warnings":warnings,"routes":rows,"config_audit":audit});
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(0)
 }

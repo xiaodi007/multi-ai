@@ -2206,6 +2206,94 @@ fn background_aliases_are_deduplicated_and_doctor_brief_is_offline() {
 }
 
 #[test]
+fn doctor_reports_route_configuration_source_and_drift() {
+    let f = Fixture::new(json!([]));
+    let path = f.config.join("routes.json");
+    fs::remove_file(&path).unwrap();
+    let full = |extra: &[&str]| {
+        let mut args = vec!["doctor", "--json"];
+        args.extend_from_slice(extra);
+        let output = f.run(&args);
+        ok(&output);
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["config_audit"].clone()
+    };
+    assert_eq!(
+        full(&[]),
+        json!({"routes_source":"builtin","shadowed_builtin_ids":[],"non_builtin_ids":[],"modified_builtin_ids":[]})
+    );
+
+    fs::write(&path, include_str!("fixtures/routes-e5356c7.json")).unwrap();
+    let routes_before = f.run(&["routes", "--json"]);
+    ok(&routes_before);
+    let audit = full(&["--only", "agy-cli"]);
+    assert_eq!(audit["routes_source"], "user_file");
+    assert_eq!(
+        audit["shadowed_builtin_ids"],
+        json!([
+            "agy-claude-opus-5-5-high-cli",
+            "agy-claude-opus-5-5-low-cli",
+            "agy-claude-opus-5-5-medium-cli",
+            "agy-claude-sonnet-5-5-high-cli",
+            "agy-claude-sonnet-5-5-low-cli",
+            "agy-claude-sonnet-5-5-medium-cli",
+            "agy-gemini-4-carbon-high-cli",
+            "agy-gemini-4-carbon-low-cli",
+            "agy-gemini-4-carbon-medium-cli",
+            "agy-gemini-4-neon-high-cli",
+            "agy-gemini-4-neon-low-cli",
+            "agy-gemini-4-neon-medium-cli",
+            "agy-gemini-4-neon-xhigh-cli",
+            "agy-gemini-pro-orchestrator-argon-cli",
+            "agy-gemini-pro-orchestrator-cli",
+            "agy-gemini-pro-orchestrator-neon-cli"
+        ])
+    );
+    assert_eq!(
+        audit["non_builtin_ids"],
+        json!([
+            "agy-claude-opus-4-6-thinking-cli",
+            "agy-claude-sonnet-4-6-cli",
+            "agy-gemini-3.8-flash-high-cli",
+            "agy-gemini-3.8-flash-low-cli",
+            "agy-gemini-3.8-flash-medium-cli",
+            "agy-gpt-oss-120b-medium-cli"
+        ])
+    );
+    assert_eq!(audit["modified_builtin_ids"], json!([]));
+    let brief = f.run(&["doctor", "--brief", "--json", "--only", "agy-cli"]);
+    ok(&brief);
+    let brief: Value = serde_json::from_slice(&brief.stdout).unwrap();
+    let brief = &brief["config_audit"];
+    assert_eq!(
+        brief,
+        &json!({"routes_source":"user_file","shadowed":16,"non_builtin":6,"modified":0})
+    );
+    assert!(serde_json::to_vec(brief).unwrap().len() <= 100);
+    let plain = f.run(&["doctor", "--only", "agy-cli"]);
+    ok(&plain);
+    assert!(String::from_utf8_lossy(&plain.stderr).contains("agy-gemini-4-neon-high-cli"));
+    let routes_after = f.run(&["routes", "--json"]);
+    ok(&routes_after);
+    assert_eq!(routes_before.stdout, routes_after.stdout);
+    assert_eq!(
+        serde_json::from_slice::<Vec<Value>>(&routes_after.stdout)
+            .unwrap()
+            .len(),
+        21
+    );
+
+    let mut current: Vec<Value> =
+        serde_json::from_str(include_str!("../config/routes.json")).unwrap();
+    let route = current.iter_mut().find(|r| r["id"] == "agy-cli").unwrap();
+    route["default_timeout"] = json!(route["default_timeout"].as_u64().unwrap() + 1);
+    fs::write(&path, serde_json::to_vec(&current).unwrap()).unwrap();
+    assert_eq!(
+        full(&[]),
+        json!({"routes_source":"user_file","shadowed_builtin_ids":[],"non_builtin_ids":[],"modified_builtin_ids":["agy-cli"]})
+    );
+}
+
+#[test]
 fn partial_generation_can_import_feedback_from_its_completed_seat() {
     let temp = tempfile::tempdir().unwrap();
     let good = script(

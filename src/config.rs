@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -96,6 +96,18 @@ pub struct Config {
     pub profiles: Value,
     pub routes: Vec<Route>,
     environment: HashMap<String, String>,
+    route_home: PathBuf,
+    user_routes: bool,
+}
+
+const BUILTIN_ROUTES: &str = include_str!("../config/routes.json");
+
+#[derive(Serialize)]
+pub(crate) struct RoutesAudit {
+    pub routes_source: &'static str,
+    pub shadowed_builtin_ids: Vec<String>,
+    pub non_builtin_ids: Vec<String>,
+    pub modified_builtin_ids: Vec<String>,
 }
 
 /// Credentials are execution-only. Debug deliberately excludes key, URL and request messages.
@@ -154,28 +166,57 @@ impl Config {
             &home.join(".config/multi-llm-pipeline/.env"),
             &mut environment,
         )?;
-        let profiles = read_or_default(
+        let (profiles, _) = read_or_default(
             &config_dir.join("profiles.json"),
             include_str!("../config/profiles.json"),
         )?;
-        let routes_value = read_or_default(
-            &config_dir.join("routes.json"),
-            include_str!("../config/routes.json"),
-        )?;
+        let (routes_value, user_routes) =
+            read_or_default(&config_dir.join("routes.json"), BUILTIN_ROUTES)?;
         let mut routes: Vec<Route> =
             serde_json::from_value(routes_value).context("Invalid routes configuration")?;
-        for route in &mut routes {
-            for arg in &mut route.argv {
-                *arg = arg.replace("{home}", &home.to_string_lossy());
-            }
-        }
+        expand_route_home(&mut routes, &home);
         let config = Self {
             profiles,
             routes,
             environment,
+            route_home: home,
+            user_routes,
         };
         config.validate()?;
         Ok(config)
+    }
+
+    pub(crate) fn routes_audit(&self) -> Result<RoutesAudit> {
+        let mut audit = RoutesAudit {
+            routes_source: if self.user_routes {
+                "user_file"
+            } else {
+                "builtin"
+            },
+            shadowed_builtin_ids: Vec::new(),
+            non_builtin_ids: Vec::new(),
+            modified_builtin_ids: Vec::new(),
+        };
+        if !self.user_routes {
+            return Ok(audit);
+        }
+        let mut builtin: Vec<Route> = serde_json::from_str(BUILTIN_ROUTES)?;
+        expand_route_home(&mut builtin, &self.route_home);
+        let builtin: BTreeMap<_, _> = builtin.iter().map(|r| (r.id.as_str(), r)).collect();
+        let effective: BTreeMap<_, _> = self.routes.iter().map(|r| (r.id.as_str(), r)).collect();
+        for (&id, &route) in &builtin {
+            match effective.get(id) {
+                None => audit.shadowed_builtin_ids.push(id.to_owned()),
+                Some(active) if route_execution_differs(route, active) => {
+                    audit.modified_builtin_ids.push(id.to_owned());
+                }
+                _ => {}
+            }
+        }
+        for &id in effective.keys().filter(|id| !builtin.contains_key(*id)) {
+            audit.non_builtin_ids.push(id.to_owned());
+        }
+        Ok(audit)
     }
 
     pub fn environment(&self) -> &HashMap<String, String> {
@@ -785,12 +826,47 @@ fn request_metadata(request: &ResolvedRequest) -> Value {
     })
 }
 
-fn read_or_default(path: &Path, embedded: &str) -> Result<Value> {
+fn route_execution_differs(a: &Route, b: &Route) -> bool {
+    fn task_types(route: &Route) -> HashSet<&str> {
+        route
+            .guidance
+            .iter()
+            .flat_map(|guide| guide.task_types.iter().map(String::as_str))
+            .collect()
+    }
+    a.legacy_id != b.legacy_id
+        || a.pool != b.pool
+        || a.family != b.family
+        || a.agentic != b.agentic
+        || a.cost != b.cost
+        || a.rank != b.rank
+        || a.argv != b.argv
+        || a.extract != b.extract
+        || a.default_timeout != b.default_timeout
+        || a.api_alias != b.api_alias
+        || a.anthropic_provider != b.anthropic_provider
+        || a.explicit_only != b.explicit_only
+        || task_types(a) != task_types(b)
+}
+
+fn expand_route_home(routes: &mut [Route], home: &Path) {
+    let home = home.to_string_lossy();
+    for route in routes {
+        for arg in &mut route.argv {
+            *arg = arg.replace("{home}", &home);
+        }
+    }
+}
+
+fn read_or_default(path: &Path, embedded: &str) -> Result<(Value, bool)> {
     match fs::read_to_string(path) {
-        Ok(contents) => serde_json::from_str(&contents)
-            .with_context(|| format!("Invalid JSON configuration: {}", path.display())),
+        Ok(contents) => Ok((
+            serde_json::from_str(&contents)
+                .with_context(|| format!("Invalid JSON configuration: {}", path.display()))?,
+            true,
+        )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(serde_json::from_str(embedded)?)
+            Ok((serde_json::from_str(embedded)?, false))
         }
         Err(error) => {
             Err(error).with_context(|| format!("Cannot read configuration: {}", path.display()))
@@ -934,6 +1010,8 @@ mod tests {
         Config {
             profiles,
             routes,
+            route_home: PathBuf::new(),
+            user_routes: false,
             environment: HashMap::from([
                 (
                     "DEEPSEEK_API_KEY".to_owned(),

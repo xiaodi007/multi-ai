@@ -121,6 +121,8 @@ multi-ai text run --task vision-review --image screenshot.png --out vision.md
 
 ## 通路、配置与凭据
 
+离线 `doctor --json` 的 `config_audit` 显示路由来自二进制内置清单还是用户整文件覆盖。它列出被遮蔽的内置 ID、本地独有 ID，以及执行或选路字段有变化的同名 ID。`doctor --brief --json` 只给来源和三个计数。差异涵盖完整清单，`--only` 和 `--task-type` 只筛选通路检查结果。
+
 | 新通路 | 旧 ai-review 名称 | 额度池 | 模型来源 |
 |---|---|---|---|
 | `agy-cli` | `agy` | `google` | 固定 `gemini-4-hydrogen-medium` |
