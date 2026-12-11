@@ -99,7 +99,7 @@ multi-ai text run --task review --input evidence.md --out answer.md
 multi-ai run kimi-k3-cli --prompt-file evidence.md --cwd /path/to/repo --out review.md
 
 # 并行评审及备援；API 通路需要附带正文
-multi-ai review --input evidence.md --text-ready --outdir reviews --seats 2
+multi-ai review --cwd . --input evidence.md --text-ready --outdir reviews --seats 2
 multi-ai verify --findings review.md --cwd /path/to/repo --out verify.md
 
 # 批量任务与历史统计
@@ -185,9 +185,9 @@ multi-ai feedback --run RUN-UUID --report ATTEMPT-ID \
 
 ```sh
 multi-ai doctor --brief --task-type review --json
-multi-ai review --only kimi-k3-cli --fallback grok-cli --no-quota \
+multi-ai review --cwd . --only kimi-k3-cli --fallback grok-cli --no-quota \
   --input evidence.md --text-ready --outdir reviews --format brief
-multi-ai review --only kimi-k3-cli --fallback grok-cli --no-quota \
+multi-ai review --cwd . --only kimi-k3-cli --fallback grok-cli --no-quota \
   --background requirements.md --input current-diff.md --text-ready \
   --outdir reviews --format brief --since-run EARLIER_RUN_UUID
 ```
@@ -218,6 +218,10 @@ multi-ai review --only kimi-k3-cli --fallback grok-cli --no-quota \
 `read_full_recommended` 为真时，按 `read_full_reasons` 打开同代的 `findings` 或
 `reports`。零席时 `reports` 为 `null`，可读取 `findings` 和派发状态。
 缺席、失败、漏显定位项、出现未定位项，以及席位交付了正文但未提取出定位项，都触发此提示。
+简版和同代交接的 `workspace_protections` 记录源码核验和账本作者家族排除的状态。省略
+`--cwd` 时两项为 `skipped_no_cwd`。指定目录后仍需有可核对的 Git 文件身份，且前后身份一致，
+源码核验才为 `checked`。账本排除的 `checked` 表示运行过账本检查，是否命中取决于该工作树的实施记录。
+通过 `--author-run` 或 `--exclude-family` 显式指定的排除独立生效。
 有未被发现索引覆盖的文字时提示 `uncovered_prose`，由读取者判断这些内容是否需要核验。
 使用 `--since-run` 时，`delta_unreported_count` 与 `delta_ambiguous_count` 任一非零也会触发。
 这些字段在字节预算压缩后仍保留。报告中无位置、无标记的自然语言结论可能未进入索引，合入结论仍需查原文。
@@ -533,7 +537,7 @@ multi-ai outcome suggest --all --into main --apply
 ### 评审按模型家族排除
 
 ```sh
-multi-ai review --input diff.md --text-ready --outdir reviews --exclude-family openai
+multi-ai review --cwd . --input diff.md --text-ready --outdir reviews --exclude-family openai
 multi-ai review --cwd WORKTREE --outdir reviews --author-run RUN_ID
 multi-ai verify --findings reviews/kimi.md --cwd WORKTREE --out verified.md --author-run RUN_ID
 ```

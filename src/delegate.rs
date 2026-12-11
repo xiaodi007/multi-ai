@@ -344,7 +344,7 @@ fn request_messages(packet: &Packet, task: &str, role: &str, api: bool) -> Resul
         for file in &packet.manifest.files {
             let source = packet.read(&file.path)?;
             bytes += source.len();
-            if bytes > 512 * 1024 {
+            if bytes > crate::packet::MAX_API_PACKET_BYTES {
                 bail!("API packet exceeds 512 KiB; zero model calls");
             }
             user.push_str(&format!("\nSOURCE {} SHA256={}\n", file.path, file.sha256));

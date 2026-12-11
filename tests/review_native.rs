@@ -1517,6 +1517,14 @@ esac"#,
         "## CONFIRMED 全局契约缺少回退策略"
     );
     let current = value(&f.cwd.join("out/handoff.json"));
+    assert_eq!(
+        next_brief["workspace_protections"]["source_grounding"],
+        "skipped_workspace_unstable"
+    );
+    assert_eq!(
+        current["workspace_protections"],
+        next_brief["workspace_protections"]
+    );
     let findings = value(
         &f.cwd
             .join("out")
@@ -2290,6 +2298,107 @@ fn doctor_reports_route_configuration_source_and_drift() {
     assert_eq!(
         full(&[]),
         json!({"routes_source":"user_file","shadowed_builtin_ids":[],"non_builtin_ids":[],"modified_builtin_ids":["agy-cli"]})
+    );
+}
+
+#[test]
+fn review_handoff_reports_which_workspace_protections_ran() {
+    let temp = tempfile::tempdir().unwrap();
+    let response = script(
+        temp.path(),
+        "fake",
+        "printf '### [P1] fixture\\n\\nEvidence src/actual.rs:1\\n'",
+    );
+    let mut author = make_route("author-cli", "author-pool", 1, &response, "stdout");
+    author["family"] = json!("author");
+    let f = Fixture::new(json!([
+        author,
+        make_route("other-cli", "other-pool", 2, &response, "stdout")
+    ]));
+    let review = |outdir: &str, extra: &[&str], ledger: &Path| {
+        let out = f
+            .command()
+            .env("AI_LEDGER_FILE", ledger)
+            .args([
+                "review",
+                "fixture",
+                "--only",
+                "author-cli",
+                "--only",
+                "other-cli",
+                "--seats",
+                "1",
+                "--no-quota",
+                "--outdir",
+                outdir,
+                "--format",
+                "brief",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        ok(&out);
+        assert!(out.stdout.len() <= 4096);
+        let brief: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let manifest = Path::new(brief["handoff"].as_str().unwrap());
+        let manifest = value(&f.cwd.join(manifest));
+        assert_eq!(
+            brief["workspace_protections"],
+            manifest["workspace_protections"]
+        );
+        manifest
+    };
+    let ledger = f.temp.path().join("ledger.jsonl");
+    let external = review(
+        "external",
+        &["--cwd", ".", "--source-id", "snapshot"],
+        &ledger,
+    );
+    assert_eq!(
+        external["workspace_protections"]["source_grounding"],
+        "skipped_no_git_identity"
+    );
+
+    let git = Command::new("/usr/bin/git")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .args(["init", "--quiet", "--template=", "-b", "fixture"])
+        .current_dir(&f.cwd)
+        .output()
+        .unwrap();
+    ok(&git);
+    fs::create_dir(f.cwd.join("src")).unwrap();
+    fs::write(f.cwd.join("src/actual.rs"), "fn fixture() {}\n").unwrap();
+    fs::write(
+        &ledger,
+        format!(
+            "{}\n",
+            json!({"event":"start","what":"delegate implement author-cli","task_type":"implement","cwd":f.cwd,"branch":"fixture"})
+        ),
+    )
+    .unwrap();
+
+    let implicit = review("implicit", &[], &ledger);
+    assert_eq!(implicit["seats"][0]["route"], "author-cli");
+    assert_eq!(
+        implicit["workspace_protections"],
+        json!({"source_grounding":"skipped_no_cwd","ledger_author_exclusion":"skipped_no_cwd"})
+    );
+    let explicit = review("explicit", &["--cwd", "."], &ledger);
+    assert_eq!(explicit["seats"][0]["route"], "other-cli");
+    assert_eq!(
+        explicit["workspace_protections"],
+        json!({"source_grounding":"checked","ledger_author_exclusion":"checked"})
+    );
+    let disabled = review(
+        "disabled",
+        &["--cwd", ".", "--exclude-family", "author"],
+        Path::new("off"),
+    );
+    assert_eq!(disabled["seats"][0]["route"], "other-cli");
+    assert_eq!(
+        disabled["workspace_protections"]["ledger_author_exclusion"],
+        "skipped_ledger_disabled"
     );
 }
 

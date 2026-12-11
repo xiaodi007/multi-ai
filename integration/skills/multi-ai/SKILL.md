@@ -35,10 +35,12 @@ Choose the smallest useful operation:
 | Batch of independent jobs | `batch --jobs jobs.json --outdir results --resume` |
 | Local history statistics | `stats` or `stats --json` |
 | Explicitly authorized code implementation | `delegate implement codex-cli --cwd /path/to/clean-worktree --prompt-file brief.md --out /outside/worktree/summary.md` |
-| Parallel review | `review --input evidence.md --text-ready --seats 2 --outdir reviews` |
+| Parallel repository review | `review --cwd . --input evidence.md --text-ready --seats 2 --outdir reviews` |
 | Verify a report | `verify --findings reviews/report.md --cwd /path/to/work --out verified.md` |
 | Text or images through API profiles | `text glm --input evidence.md --out answer.md` or `text run --task vision-review --image image.png --out vision.md` |
 | Inspect aliases, tasks, domains | `text aliases`, `text profiles`, `text domains` |
+
+Run the repository example from the authorized worktree. In brief output, check `workspace_protections` for Git source grounding and ledger-based author exclusion. For material-only review, choose the working directory according to the authorized scope.
 
 Use explicit route names such as `glm-api`, `kimi-k3-cli`, and `codex-cli`; `routes` supplies the full configured list. `--only ROUTE…` selects review candidates. The review scheduler deduplicates quota pools. `--only` also bounds implicit backups, and repeated `--fallback ROUTE` explicitly authorizes alternatives. With one authorized route, prefer `run`. For a compact review, use `doctor --brief --task-type review --json` and `review --format brief --outdir DIR`; read the emitted generation’s disagreements and reports only as needed. Respect exclusions, cost preferences, and the requested scope. A single text request does not need a roundtable. API routes only see the supplied text/images; they cannot inspect the path passed in `--cwd`. CLI routes can use vendor tools in their working directory, so choose an appropriately scoped directory.
 

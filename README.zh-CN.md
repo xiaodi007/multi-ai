@@ -94,7 +94,7 @@ multi-ai run kimi-k3-cli --prompt-file brief.md --cwd ~/src/project --out review
 multi-ai text glm --input evidence.md --out answer.md
 
 # 两个不同额度池的席位并行评审，排除写这次改动的模型家族
-multi-ai review --input diff.md --text-ready --outdir reviews --seats 2 --exclude-family openai --with-consensus
+multi-ai review --cwd . --input diff.md --text-ready --outdir reviews --seats 2 --exclude-family openai --with-consensus
 
 # 对照多份评审：结论相反的排最前，列成待执行验证清单
 # RUN_UUID 取自评审结束时给出的交接路径

@@ -30,6 +30,8 @@ API alias复用现有模型解析器，例如 `deepseek-flash`、`glm-flash`、`
 
 快照上限8MiB、2,000文件、单文件512KiB；API材料上限512KiB。调查的初始提示不载入源码，模型只通过同一Rust程序的内部stdio MCP服务按需list/search/read。服务验证清单、路径、哈希与读取预算，不提供shell或任意文件系统入口。默认40次工具调用、累计256KiB，超限记为未完成。
 
+`pack` 清单的 `api_compatible` 表示授权文件的原始字节总量是否在 512 KiB 内。当前版本仍可读取缺少该字段的旧快照，快照哈希算法保持兼容。生成的新快照请用支持该字段的二进制读取。
+
 两家CLI使用私有运行home/cwd与受控agent，禁用native工具、扩展、hooks、其他MCP、网页和子agent发现。该边界依靠已验收CLI工具限制与Rust读取服务，厂商进程本身仍需读取登录配置。无需在Codex/Claude注册MCP，不是原生子agent面板功能。
 
 `doctor`、`routes --json`显示支持角色、受检版本、配置与登录文件可用性，不把离线检查称为登录/额度健康验证。未知版本拒绝受限调查；不能退回旧run通路绕过边界。已有独立登录时优先使用，否则引用原厂商登录，私有运行目录不归档凭据；无法复用时按照[CLI隔离文档](CLI-ISOLATION.md)建立独立登录。

@@ -46,6 +46,8 @@ pub struct PacketManifest {
     pub files: Vec<PacketFile>,
     pub exclusions: Vec<Exclusion>,
     pub total_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_compatible: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +88,12 @@ impl Packet {
             || disk.identity()? != self.manifest.packet_hash
         {
             bail!("packet manifest changed or its hash is invalid");
+        }
+        if disk
+            .api_compatible
+            .is_some_and(|compatible| compatible != (disk.total_bytes <= MAX_API_PACKET_BYTES))
+        {
+            bail!("packet API compatibility does not match its material size");
         }
         self.verify_manifest()?;
         for file in &self.manifest.files {
@@ -216,6 +224,7 @@ pub fn create(root: &Path, inputs: &[String], scopes: &[String], outdir: &Path) 
             })
             .collect(),
         total_bytes: collector.total,
+        api_compatible: Some(collector.total <= MAX_API_PACKET_BYTES),
     };
     manifest.packet_hash = manifest.identity()?;
     let parent = outdir.parent().context("packet output needs a parent")?;

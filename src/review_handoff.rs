@@ -214,6 +214,28 @@ impl Handoff {
                         == Some(before)
             })
         });
+        let source_grounding = if matching_workspace.is_some() {
+            "checked"
+        } else if self.cwd.is_none() {
+            "skipped_no_cwd"
+        } else if self
+            .workspace
+            .as_ref()
+            .is_some_and(|before| before["files_sha256"].is_string())
+        {
+            "skipped_workspace_unstable"
+        } else {
+            "skipped_no_git_identity"
+        };
+        let ledger_author_exclusion = if self.cwd.is_none() {
+            "skipped_no_cwd"
+        } else if crate::ledger::ledger_file().is_none() {
+            "skipped_ledger_disabled"
+        } else if args.has("allow-same-family") {
+            "skipped_allow_same_family"
+        } else {
+            "checked"
+        };
         // Provider order makes source-order ties independent of completion timing.
         bodies.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
         let (mut aligned, sources) = consensus::align_reports(&bodies, args, true)?;
@@ -278,6 +300,10 @@ impl Handoff {
             "disagreements": relative.join("disagreements.md"),
             "feedback": relative.join("feedback.tsv"), "feedback_reports": relative.join("reports"),
             "evidence": evidence, "seats": seats,
+            "workspace_protections":{
+                "source_grounding":source_grounding,
+                "ledger_author_exclusion":ledger_author_exclusion,
+            },
             "top_findings": top,
             "omitted_findings": omitted,
             "unaligned_count": unaligned.len(),
@@ -438,6 +464,9 @@ fn compact_brief(location: &Path, envelope: &Value) -> Result<String> {
         "findings": "findings.json", "reports": (complete_seats > 0).then_some("reports"),
         "unaligned_count": unaligned_count,
     });
+    if let Some(protections) = envelope.get("workspace_protections") {
+        brief["workspace_protections"] = protections.clone();
+    }
     if delta_unreported.is_some() || delta_ambiguous.is_some() {
         brief["delta_unreported_count"] = json!(delta_unreported.unwrap_or_default());
         brief["delta_ambiguous_count"] = json!(delta_ambiguous.unwrap_or_default());

@@ -95,7 +95,7 @@ multi-ai text glm --input evidence.md --out answer.md
 
 # Parallel review by two seats from different quota pools,
 # excluding the model family that wrote the change
-multi-ai review --input diff.md --text-ready --outdir reviews --seats 2 --exclude-family openai --with-consensus
+multi-ai review --cwd . --input diff.md --text-ready --outdir reviews --seats 2 --exclude-family openai --with-consensus
 
 # Read the current generation's disagreements and suggested verification work
 # Use the run UUID from the handoff path printed by review

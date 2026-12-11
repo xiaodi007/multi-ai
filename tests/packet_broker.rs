@@ -61,6 +61,56 @@ fn snapshot_is_stable_deduplicated_and_binds_current_worktree() {
 }
 
 #[test]
+fn pack_reports_api_size_compatibility_and_new_reader_accepts_old_manifests() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("limit.txt"),
+        vec![b' '; packet::MAX_API_PACKET_BYTES],
+    )
+    .unwrap();
+    fs::write(root.join("extra.txt"), "x").unwrap();
+
+    for (name, files, expected) in [
+        ("at-limit", vec!["limit.txt"], true),
+        ("over-limit", vec!["limit.txt", "extra.txt"], false),
+    ] {
+        let dir = t.path().join(name);
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_multi-ai"));
+        command
+            .env_clear()
+            .env("HOME", t.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("MULTI_AI_STATE_DIR", t.path().join("state"))
+            .current_dir(t.path())
+            .args(["pack", "--root"])
+            .arg(&root)
+            .arg("--outdir")
+            .arg(&dir);
+        for file in files {
+            command.args(["--input", file]);
+        }
+        let out = command.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let output: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let path = dir.join("manifest.json");
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(manifest["api_compatible"], expected);
+        assert_eq!(output["manifest"], manifest);
+        assert_eq!(output["model_calls"], 0);
+        let original = Packet::load(&dir).unwrap();
+        manifest.as_object_mut().unwrap().remove("api_compatible");
+        fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert_eq!(Packet::load(&dir).unwrap().hash(), original.hash());
+    }
+}
+
+#[test]
 fn snapshot_excludes_credentials_extensions_binary_and_artifacts() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path().join("repo");
