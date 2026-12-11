@@ -1,5 +1,6 @@
 use crate::{
     args::Args,
+    cli::UsageError,
     consensus, packet,
     runtime::{self, OutputContext},
 };
@@ -47,7 +48,7 @@ impl Handoff {
         };
         let enabled = brief || args.has("with-consensus") || args.has("since-run");
         if args.has("prior-fp") && !args.has("since-run") {
-            bail!("--prior-fp requires --since-run RUN_ID");
+            return Err(UsageError("--prior-fp requires --since-run RUN_ID".into()).into());
         }
         if enabled && (!args.has("outdir") || args.has("dry-run")) {
             bail!("review handoff requires --outdir and cannot be used with --dry-run");
@@ -75,13 +76,16 @@ impl Handoff {
                 let id = Uuid::parse_str(id)
                     .context("--since-run requires a full run UUID")?
                     .to_string();
-                let generation = root.join("runs").join(&id);
-                check_kind(&generation, true)?;
-                let bytes = packet::read_beneath(&generation, "findings.json", 16 * 1024 * 1024)
-                    .context("read baseline findings in this review outdir")?;
+                let generation = format!("runs/{id}");
+                let bytes = packet::read_beneath(
+                    root,
+                    &format!("{generation}/findings.json"),
+                    16 * 1024 * 1024,
+                )
+                .context("read baseline findings in this review outdir")?;
                 let manifest: Value = serde_json::from_slice(&packet::read_beneath(
-                    &generation,
-                    "handoff.json",
+                    root,
+                    &format!("{generation}/handoff.json"),
                     16 * 1024 * 1024,
                 )?)?;
                 if manifest["run_id"] != id
@@ -105,8 +109,12 @@ impl Handoff {
                 .as_array()
                 .context("baseline has no findings array")?;
             for id in &prior_fp {
-                if !rows.iter().any(|row| row["finding_id"] == id.as_str()) {
-                    bail!("--prior-fp {id} does not identify a baseline finding");
+                let mut matches = rows.iter().filter(|row| row["finding_id"] == id.as_str());
+                if matches.next().is_none() {
+                    bail!("--prior-fp {id} does not identify a located baseline finding");
+                }
+                if matches.next().is_some() {
+                    bail!("--prior-fp {id} is ambiguous in the baseline generation");
                 }
             }
         }
@@ -211,6 +219,10 @@ impl Handoff {
         let (mut aligned, sources) = consensus::align_reports(&bodies, args, true)?;
         let rows = aligned["rows"].as_array_mut().context("findings missing")?;
         annotate_rows(rows, matching_workspace.map(PathBuf::as_path));
+        for (index, row) in rows.iter_mut().enumerate() {
+            row["finding_id"] = json!(format!("{run}:{}", index + 1));
+        }
+        let located_count = rows.len();
         let reported_routes: BTreeSet<_> = reports
             .iter()
             .filter_map(|row| row["route"].as_str())
@@ -234,15 +246,21 @@ impl Handoff {
                 .map(|verified| verified != matching_workspace.is_some())
                 .into();
         }
+        let unaligned = aligned["unaligned"]
+            .as_array_mut()
+            .context("unaligned findings missing")?;
+        for (index, row) in unaligned.iter_mut().enumerate() {
+            row["finding_id"] = json!(format!("{run}:{}", located_count + index + 1));
+        }
         let evidence = json!({
             "prompt_sha256": evidence_sha256, "dissent_prompt_sha256": dissent_sha256,
             "workspace": self.workspace, "workspace_matched_at_handoff": matching_workspace.is_some(),
         });
         let findings = json!({
-            "schema_version": 1, "run_id": run, "status": outcome,
+            "schema_version": 1, "anchor_schema": 1, "run_id": run, "status": outcome,
             "evidence": evidence, "reported_routes":reported_routes,
             "rows": aligned["rows"], "unaligned": aligned["unaligned"],
-            "delta": delta,
+            "delta": delta, "uncovered_prose": aligned["uncovered_prose"],
         });
         let (top, omitted) = brief_findings(findings["rows"].as_array().unwrap(), &sources);
         let unaligned = findings["unaligned"].as_array().unwrap();
@@ -263,6 +281,7 @@ impl Handoff {
             "top_findings": top,
             "omitted_findings": omitted,
             "unaligned_count": unaligned.len(),
+            "uncovered_prose": findings["uncovered_prose"],
             "top_unaligned": unaligned_preview.iter().take(3).collect::<Vec<_>>(),
         });
         if let Some(delta) = findings["delta"].as_object() {
@@ -387,11 +406,12 @@ fn compact_brief(location: &Path, envelope: &Value) -> Result<String> {
         .collect();
     let mut omitted = envelope["omitted_findings"].as_u64().unwrap_or_default();
     let unaligned_count = envelope["unaligned_count"].as_u64().unwrap_or_default();
+    let uncovered_prose = envelope["uncovered_prose"] == true;
     let mut unaligned: Vec<_> = envelope["top_unaligned"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|row| json!({"seat":clip(&row["seat"], 64),"summary":clip(&row["summary"], 120)}))
+        .map(|row| json!({"finding_id":row["finding_id"],"seat":clip(&row["seat"], 64),"summary":clip(&row["summary"], 120)}))
         .collect();
     let mut failures: Vec<_> = envelope["seats"]
         .as_array()
@@ -426,6 +446,7 @@ fn compact_brief(location: &Path, envelope: &Value) -> Result<String> {
         let reasons: Vec<_> = [
             (omitted > 0, "omitted_findings"),
             (unaligned_count > 0, "unaligned_findings"),
+            (uncovered_prose, "uncovered_prose"),
             (complete_seats < target_seats, "incomplete_seats"),
             (has_failed_seats, "failed_seats"),
             (no_located_findings, "no_located_findings"),
@@ -544,11 +565,7 @@ fn annotate_rows(rows: &mut [Value], cwd: Option<&Path>) {
         } else {
             (None, None)
         };
-        let summary = row["summary"].as_str().unwrap_or_default();
-        // IDs address a row in a particular inventory, not the matching policy.
-        let id = runtime::sha256(format!("{}\0{summary}", row["location"]).as_bytes());
         let path = json!(path);
-        row["finding_id"] = json!(&id[..24]);
         row["ungrounded"] = json!(grounded.map(|valid| !valid));
         row["path"] = path;
         row["start_line"] = json!(start);
@@ -914,6 +931,43 @@ mod tests {
     }
 
     #[test]
+    fn handoff_keeps_unrelated_file_references_and_ambiguous_colocated_findings_separate() {
+        let file_reports = [
+            (
+                "first".into(),
+                "## CONFIRMED `src/config.rs` drops an option".into(),
+            ),
+            (
+                "second".into(),
+                "## REFUTED `src/config.rs` verifies a checksum".into(),
+            ),
+        ];
+        let (index, _) = consensus::align_reports(&file_reports, &Args::default(), true).unwrap();
+        let rows = index["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|row| row["anchors"].as_array().unwrap().len() == 1)
+        );
+
+        let mut reports = [
+            ("first".into(), "### [P1] transaction recovery\n\nsrc/logic.rs:7\n\n### [P1] result filter\n\nsrc/logic.rs:7".into()),
+            ("second".into(), "## REFUTED src/logic.rs:7 result filter".into()),
+        ];
+        for _ in 0..2 {
+            let (index, _) = consensus::align_reports(&reports, &Args::default(), true).unwrap();
+            let rows = index["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), 3);
+            assert!(
+                rows.iter()
+                    .all(|row| row["anchors"].as_array().unwrap().len() == 1)
+            );
+            assert_eq!(index["pending_verification"], json!([]));
+            reports.swap(0, 1);
+        }
+    }
+
+    #[test]
     fn severity_headings_keep_table_evidence_and_conflict_with_refutations() {
         for heading in [
             "[P0]",
@@ -1032,6 +1086,18 @@ mod tests {
     }
 
     #[test]
+    fn brief_rejects_an_oversized_path_after_exhausting_removable_fields() {
+        let path = PathBuf::from("长".repeat(2000));
+        let result = compact_brief(&path, &json!({"target_seats":1,"complete_seats":0}));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("handoff path too long")
+        );
+    }
+
+    #[test]
     fn ambiguous_candidates_do_not_inherit_a_baseline_verdict() {
         let baseline = json!({"rows":[
             {"finding_id":"prior","location":"a.rs:5","summary":"session lock lost during transaction"}
@@ -1145,12 +1211,15 @@ mod tests {
         ], &Args::default(),true).unwrap();
         let mut rows = report["rows"].as_array().unwrap().clone();
         assert_eq!(report["unaligned"].as_array().unwrap().len(), 2);
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         annotate_rows(&mut rows, Some(temp.path()));
         assert_eq!(rows[0]["location"], "docker/Dockerfile");
         assert_eq!(rows[0]["ungrounded"], false);
         assert_eq!(rows[1]["location"], "src/a.rs");
-        assert_eq!(rows[1]["seats"], json!(["first", "second"]));
+        assert_eq!(rows[1]["seats"], json!(["first"]));
         assert_eq!(rows[1]["ungrounded"], false);
+        assert_eq!(rows[2]["location"], "src/a.rs");
+        assert_eq!(rows[2]["seats"], json!(["second"]));
+        assert_eq!(rows[2]["ungrounded"], false);
     }
 }

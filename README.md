@@ -95,10 +95,11 @@ multi-ai text glm --input evidence.md --out answer.md
 
 # Parallel review by two seats from different quota pools,
 # excluding the model family that wrote the change
-multi-ai review --input diff.md --text-ready --outdir reviews --seats 2 --exclude-family openai
+multi-ai review --input diff.md --text-ready --outdir reviews --seats 2 --exclude-family openai --with-consensus
 
-# Cross-check several reviews: opposite verdicts first, as an executable-verification list
-multi-ai consensus reviews/*.md --out consensus.md
+# Read the current generation's disagreements and suggested verification work
+# Use the run UUID from the handoff path printed by review
+cat reviews/runs/RUN_UUID/disagreements.md
 
 # Verify a list of findings against the code
 multi-ai verify --findings review.md --cwd ~/src/project --out verify.md

@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fs, sync::LazyLock};
+use std::{fs, ops::Range, sync::LazyLock};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -175,28 +175,109 @@ pub(crate) fn review_heading_verdict(scope: &str, label: &str) -> Option<bool> {
         .map_or(Some(true), |verdict| positive(verdict.as_str()))
 }
 
+#[derive(Default)]
+pub(crate) struct FindingScope {
+    pub text: String,
+    pub span: Range<usize>,
+}
+
+impl FindingScope {
+    fn push_line(&mut self, line: &str, start: usize) {
+        if self.text.is_empty() {
+            self.span.start = start;
+        } else {
+            self.text.push('\n');
+        }
+        self.text.push_str(line);
+        self.span.end = start + line.len();
+    }
+}
+
+fn fence_line(line: &str) -> Option<(u8, usize, &str)> {
+    let unindented = line.trim_start_matches(' ');
+    let marker = *unindented.as_bytes().first()?;
+    if line.len() - unindented.len() > 3 || !matches!(marker, b'`' | b'~') {
+        return None;
+    }
+    let width = unindented
+        .bytes()
+        .take_while(|&byte| byte == marker)
+        .count();
+    (width >= 3).then(|| (marker, width, &unindented[width..]))
+}
+
+fn can_open_fence(lines: &[&str]) -> Vec<bool> {
+    let mut longest_closer = [0; 2];
+    let mut openers = vec![false; lines.len()];
+    // Only protect closed fences so an incomplete block cannot swallow later findings.
+    for (index, line) in lines.iter().enumerate().rev() {
+        let Some((marker, width, tail)) = fence_line(line) else {
+            continue;
+        };
+        let longest = &mut longest_closer[usize::from(marker == b'~')];
+        openers[index] = *longest >= width && (marker == b'~' || !tail.contains('`'));
+        if tail.trim().is_empty() {
+            *longest = (*longest).max(width);
+        }
+    }
+    openers
+}
+
 /// One table row or one finding paragraph per scope; a verdict heading owns what follows.
-pub(crate) fn finding_scopes(report: &str, preserve_headings: bool) -> Vec<String> {
+/// Keep the normalized text used for matching and the separate byte range in the original report.
+pub(crate) fn finding_scopes(report: &str, preserve_headings: bool) -> Vec<FindingScope> {
     let locations = &*LOCATIONS;
-    let normalized = report.replace("\r\n", "\n");
     let heading = Regex::new(r"^\s*(#{1,6})\s+").unwrap();
     let numbered = Regex::new(r"^\s*[0-9]+[.)]\s+").unwrap();
     let mut scopes = Vec::new();
-    let mut scope = String::new();
+    let mut scope = FindingScope::default();
     let mut verdict_context = false;
     let mut heading_depth = None;
     let mut protected_heading = false;
     let mut after_blank = false;
-    for line in normalized.lines() {
+    let mut offset = 0;
+    let lines: Vec<_> = report.split_inclusive('\n').collect();
+    let openers = if preserve_headings {
+        can_open_fence(&lines)
+    } else {
+        Vec::new()
+    };
+    let mut fence = None;
+    for (index, raw) in lines.into_iter().enumerate() {
+        let start = offset;
+        offset += raw.len();
+        let line = raw
+            .strip_suffix('\n')
+            .map_or(raw, |line| line.strip_suffix('\r').unwrap_or(line));
+        let end = start + line.len();
+        if let Some((marker, width)) = fence {
+            scope.push_line(line, start);
+            if fence_line(line).is_some_and(|(closer, len, tail)| {
+                marker == closer && len >= width && tail.trim().is_empty()
+            }) {
+                fence = None;
+            }
+            continue;
+        }
+        if openers.get(index) == Some(&true) {
+            let (marker, width, _) = fence_line(line).unwrap();
+            fence = Some((marker, width));
+            scope.push_line(line, start);
+            after_blank = false;
+            continue;
+        }
         let verdict = positive(line);
         let depth = heading.captures(line).map(|c| c[1].len());
         let explicit_heading =
             preserve_headings && depth.is_some() && review_heading_label(line).is_some();
         if line.trim_start().starts_with('|') && !protected_heading {
-            if !scope.is_empty() {
+            if !scope.text.is_empty() {
                 scopes.push(std::mem::take(&mut scope));
             }
-            scopes.push(line.to_owned());
+            scopes.push(FindingScope {
+                text: line.to_owned(),
+                span: start..end,
+            });
             verdict_context = false;
             heading_depth = None;
             protected_heading = false;
@@ -207,8 +288,8 @@ pub(crate) fn finding_scopes(report: &str, preserve_headings: bool) -> Vec<Strin
             after_blank = true;
             // A labelled Markdown heading owns its following paragraphs and evidence lists.
             if !verdict_context
-                && (positive(&scope).is_none() || locations.is_match(&scope))
-                && !scope.is_empty()
+                && (positive(&scope.text).is_none() || locations.is_match(&scope.text))
+                && !scope.text.is_empty()
             {
                 scopes.push(std::mem::take(&mut scope));
                 if preserve_headings {
@@ -230,13 +311,14 @@ pub(crate) fn finding_scopes(report: &str, preserve_headings: bool) -> Vec<Strin
             && (preserve_headings || !verdict_context || verdict.is_some());
         let new_location = !protected_heading
             && locations.is_match(line)
-            && locations.is_match(&scope)
+            && locations.is_match(&scope.text)
             && (!verdict_context || verdict.is_some());
         let new_paragraph = preserve_headings
             && after_blank
             && !protected_heading
             && verdict_context
             && scope
+                .text
                 .lines()
                 .next()
                 .is_some_and(|first| numbered.is_match(first))
@@ -247,7 +329,8 @@ pub(crate) fn finding_scopes(report: &str, preserve_headings: bool) -> Vec<Strin
                 || ["* **", "- **", "+ **"]
                     .iter()
                     .any(|prefix| line.starts_with(prefix)));
-        if !scope.is_empty() && (new_heading || new_numbered || new_location || new_paragraph) {
+        if !scope.text.is_empty() && (new_heading || new_numbered || new_location || new_paragraph)
+        {
             scopes.push(std::mem::take(&mut scope));
             verdict_context = false;
             heading_depth = None;
@@ -265,12 +348,9 @@ pub(crate) fn finding_scopes(report: &str, preserve_headings: bool) -> Vec<Strin
         } else if (depth.is_some() || numbered.is_match(line)) && verdict.is_some() {
             verdict_context = true;
         }
-        if !scope.is_empty() {
-            scope.push('\n');
-        }
-        scope.push_str(line);
+        scope.push_line(line, start);
     }
-    if !scope.is_empty() {
+    if !scope.text.is_empty() {
         scopes.push(scope);
     }
     scopes
@@ -294,14 +374,14 @@ fn scope_matches(value: &Canary, scope: &str, locations: &Regex) -> bool {
             .is_match(scope)
     }
 }
-fn evaluate_scopes(values: &[Canary], scopes: &[String], locations: &Regex) -> Value {
+fn evaluate_scopes(values: &[Canary], scopes: &[FindingScope], locations: &Regex) -> Value {
     let details = values
         .iter()
         .filter(|value| !value.decoy)
         .map(|value| {
             let mut mentioned = false;
             // A table row or individual finding is the verdict scope, never the report.
-            let hit = scopes.iter().any(|scope| {
+            let hit = scopes.iter().map(|scope| scope.text.as_str()).any(|scope| {
                 let matches = scope_matches(value, scope, locations);
                 mentioned |= matches;
                 matches
@@ -321,8 +401,9 @@ fn evaluate_scopes(values: &[Canary], scopes: &[String], locations: &Regex) -> V
         .map(|value| {
             let verdicts: Vec<Option<bool>> = scopes
                 .iter()
+                .map(|scope| scope.text.as_str())
                 .filter(|scope| scope_matches(value, scope, locations))
-                .map(|scope| positive(scope))
+                .map(positive)
                 .collect();
             let outcome = if verdicts.contains(&Some(true)) {
                 "agreed"

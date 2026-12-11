@@ -10,6 +10,7 @@ pub mod consensus;
 pub mod delegate;
 pub mod delegate_cli;
 pub mod family;
+mod handoff_show;
 mod hooks;
 pub mod implement;
 mod ledger;

@@ -8,8 +8,13 @@
 //! and a second round is where one model's error becomes the group's.
 use crate::{args::Args, canary, runtime, scorecard};
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 const LINE_TOLERANCE: u64 = 3;
 
@@ -32,6 +37,13 @@ pub(crate) struct RowSource {
     pub titled: bool,
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ReportAnchor<'a> {
+    pub seat: &'a str,
+    pub byte_start: usize,
+    pub byte_end: usize,
+}
+
 fn summary(scope: &str, limit: usize) -> String {
     let text = scope
         .lines()
@@ -44,6 +56,32 @@ fn summary(scope: &str, limit: usize) -> String {
 }
 fn same_path(a: &str, b: &str) -> bool {
     a == b || a.ends_with(&format!("/{b}")) || b.ends_with(&format!("/{a}"))
+}
+
+fn ambiguous_locations(findings: &[Finding]) -> BTreeSet<usize> {
+    let mut by_line = BTreeMap::<u64, Vec<&Finding>>::new();
+    for finding in findings.iter().filter(|finding| finding.titled) {
+        if let Some(line) = finding.line {
+            by_line.entry(line).or_default().push(finding);
+        }
+    }
+    findings
+        .iter()
+        .filter_map(|finding| {
+            let line = finding.line?;
+            let mut seat_scopes = BTreeMap::new();
+            let shared_location = by_line
+                .range(line.saturating_sub(LINE_TOLERANCE)..=line.saturating_add(LINE_TOLERANCE))
+                .flat_map(|(_, candidates)| candidates)
+                .filter(|other| same_path(&finding.path, &other.path))
+                .any(|other| {
+                    seat_scopes
+                        .insert(other.seat.as_str(), other.scope_order)
+                        .is_some_and(|previous| previous != other.scope_order)
+                });
+            shared_location.then_some(finding.citation_order)
+        })
+        .collect()
 }
 
 fn file_reference(token: &str) -> Option<String> {
@@ -174,14 +212,24 @@ pub(crate) fn align_reports(
     let mut unaligned = Vec::new();
     let mut seats = Vec::new();
     let mut scope_order = 0;
-    for (seat, text) in reports {
-        let seat = seat.to_string();
+    let mut anchors = Vec::new();
+    let mut uncovered_prose = false;
+    for (provider, text) in reports {
+        let seat = provider.to_owned();
         if seats.contains(&seat) {
             bail!("duplicate report name: {seat}");
         }
         seats.push(seat.clone());
-        for scope in canary::finding_scopes(text, handoff) {
+        for parsed in canary::finding_scopes(text, handoff) {
             scope_order += 1;
+            if handoff {
+                anchors.push(ReportAnchor {
+                    seat: provider,
+                    byte_start: parsed.span.start,
+                    byte_end: parsed.span.end,
+                });
+            }
+            let scope = parsed.text;
             let heading = scope
                 .lines()
                 .next()
@@ -245,12 +293,25 @@ pub(crate) fn align_reports(
                     }
                 }
             }
-            // Unlocated prose without a verdict is narration, not a finding.
             if !located && (verdict.is_some() || heading.is_some()) {
-                unaligned.push(json!({"seat":seat,"summary":summary}));
+                let mut entry = json!({"seat":seat,"summary":summary});
+                if handoff {
+                    entry["anchors"] = json!([anchors[scope_order - 1]]);
+                }
+                unaligned.push(entry);
+            } else if handoff && !located && scope.chars().any(char::is_alphanumeric) {
+                // This text was not indexed. Leave its interpretation to the reader.
+                uncovered_prose = true;
             }
         }
     }
+    // Handoff returns source excerpts together. A file-only match or an ambiguous
+    // line cannot establish which different seats are talking about the same issue.
+    let ambiguous = if handoff {
+        ambiguous_locations(&findings)
+    } else {
+        BTreeSet::new()
+    };
     // Greedy clustering on sorted locations; a finding joins the first matching cluster.
     findings.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
     let mut clusters: Vec<Vec<Finding>> = Vec::new();
@@ -260,7 +321,15 @@ pub(crate) fn align_reports(
                 && c.iter().any(|f| {
                     f.titled && f.seat == finding.seat && f.scope_order != finding.scope_order
                 });
+            let separate_seat = handoff
+                && c.iter().any(|f| {
+                    f.seat != finding.seat
+                        && (finding.line.is_none()
+                            || ambiguous.contains(&finding.citation_order)
+                            || ambiguous.contains(&f.citation_order))
+                });
             !separate_heading
+                && !separate_seat
                 && c.iter().any(|f| {
                     same_path(&f.path, &finding.path)
                         && match (f.line, finding.line) {
@@ -315,6 +384,9 @@ pub(crate) fn align_reports(
                 first_citation: representative.citation_order,
                 titled: representative.titled,
             };
+            if handoff {
+                row["anchors"] = json!(source.scopes.iter().map(|i| &anchors[i - 1]).collect::<Vec<_>>());
+            }
             (row, source)
         })
         .collect();
@@ -339,12 +411,13 @@ pub(crate) fn align_reports(
     } else {
         seat_trust(&seats, args)
     };
-    Ok((
-        json!({"seats":seats,"rows":rows,"unaligned":unaligned,"pending_verification":pending,"seat_trust":trust,
+    let mut report = json!({"seats":seats,"rows":rows,"unaligned":unaligned,"pending_verification":pending,"seat_trust":trust,
         "note":"按 path:line（路径后缀、行号±3）文本对齐，不做语义判断；未写位置的发现列在 unaligned。",
-        "pending_rule":"结论相反的行不交模型讨论第二轮：宿主补可执行验证（测试、命令或复现）并记结果，或交维护者裁决。"}),
-        sources,
-    ))
+        "pending_rule":"结论相反的行不交模型讨论第二轮：宿主补可执行验证（测试、命令或复现）并记结果，或交维护者裁决。"});
+    if handoff {
+        report["uncovered_prose"] = json!(uncovered_prose);
+    }
+    Ok((report, sources))
 }
 
 /// Sycophancy rate per seat from local decoy canaries; a seat is a report file stem, which

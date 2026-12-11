@@ -126,6 +126,7 @@ fn command_options(command: &str, implement: bool) -> Option<&'static [&'static 
         "probe" => &["only", "timeout"],
         "stats" => &["state-dir", "task-type"],
         "consensus" => &["out", "state-dir"],
+        "handoff" => &["finding", "max-bytes"],
         "scorecard" => &["state-dir", "task-type", "since"],
         "recommend" => &["task-type", "jobs", "only", "exclude", "cwd"],
         "usage" | "status" => &[],
@@ -255,6 +256,10 @@ fn help_app() -> Command {
         ),
         ("dispatch", "review 的兼容同义入口"),
         ("verify", "复核 --findings FILE"),
+        (
+            "handoff",
+            "离线读取复核原文片段；show RUN_HANDOFF --finding ID [--max-bytes N]",
+        ),
         ("text", "llm-run 原生文本功能；--timeout-ms 单位毫秒"),
         ("routes", "离线通路与模型用途；--task-type X 可筛选；--json"),
         (
@@ -604,6 +609,9 @@ async fn main_entry_inner(argv: Vec<String>) -> Result<i32> {
     }
     if command == "consensus" {
         return crate::consensus::command(&args);
+    }
+    if command == "handoff" {
+        return crate::handoff_show::command(&args);
     }
     if command == "scorecard" {
         return crate::scorecard::command(&args);

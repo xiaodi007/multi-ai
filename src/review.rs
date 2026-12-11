@@ -2327,13 +2327,16 @@ async fn dispatch(config: &Config, args: &Args, legacy: bool) -> Result<i32> {
             sha(dissent_prompt.as_bytes()),
         )?;
         if complete {
+            let root = ctx.outdir.as_ref().unwrap();
             ctx.publish_to(
-                &ctx.outdir.as_ref().unwrap().join("handoff.json"),
+                &root.join("handoff.json"),
                 &serde_json::to_string_pretty(&envelope)?,
             )?;
             let mut projection_errors = Vec::new();
+            let mut projected = HashSet::new();
             for row in &done {
                 let route = config.route(s(row, "route"), false)?;
+                projected.insert(format!("{}.md", route.legacy_id));
                 if let Err(error) = emit(&ctx, row, &route) {
                     eprintln!("兼容报告 {} 写入失败：{error:#}", route.id);
                     projection_errors.push(json!({"route":route.id,"error":format!("{error:#}")}));
@@ -2341,6 +2344,16 @@ async fn dispatch(config: &Config, args: &Args, legacy: bool) -> Result<i32> {
             }
             if !projection_errors.is_empty() {
                 status["compatibility_projection_errors"] = json!(projection_errors);
+            }
+            if fs::read_dir(root).is_ok_and(|entries| {
+                entries.filter_map(|entry| entry.ok()).any(|entry| {
+                    entry.file_type().is_ok_and(|kind| !kind.is_dir())
+                        && entry.path().extension().is_some_and(|ext| ext == "md")
+                        && !projected.contains(entry.file_name().to_string_lossy().as_ref())
+                })
+            }) {
+                status["compatibility_projection_has_extra_markdown"] = json!(true);
+                eprintln!("⚠ 顶层另有 Markdown 文件，请从本轮分代的 reports/ 读取评审报告。");
             }
         }
         Some(envelope)

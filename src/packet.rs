@@ -443,7 +443,7 @@ fn reject_existing_symlink(path: &Path) -> Result<()> {
 fn open_beneath(root: &Path, relative: &str) -> Result<File> {
     let mut current = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY)
         .open(root)?;
     if relative.is_empty() {
         return Ok(current);

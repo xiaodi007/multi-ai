@@ -200,22 +200,38 @@ multi-ai review --only kimi-k3-cli --fallback grok-cli --no-quota \
 交接分代仍在 `OUTDIR/runs`。同代包含 `dispatch.json`、`findings.json`、
 `disagreements.md`、`feedback.tsv` 及 `reports/` 下的报告和状态。路径以
 `OUTDIR` 为基准，可用文件哈希核对。完整交付写齐该代后先更新 `OUTDIR/handoff.json`，再逐个同步顶层兼容报告。机器读取以
-交接指针指向的分代为准。顶层报告是逐文件投影，进程中断可能留下混合代次，正常返回
-时若有投影写入错误，会记录在 `dispatch.json` 的 `compatibility_projection_errors`。
+交接指针指向的分代为准。顶层报告是逐文件投影，进程中断或席位变化都可能留下前一代文件。
+请直接读取当次分代的 `reports/`。如顶层另有 Markdown，stderr 会提醒，顶层 `dispatch.json`
+带 `compatibility_projection_has_extra_markdown`。投影写入错误记录在 `compatibility_projection_errors`。
 部分成功或失败保留顶层上一份成功指针。brief 含当前派发状态、失败席位与分代相对文件名，
 可从 stdout 或 stderr 给出的分代路径读完整交接。退出码按席位完成度判断。
 
 `top_findings` 按可核查性和分歧排列，优先分歧，其次全席、多席和单席发现。相同层级内，
 显式判定标题优先。报告之间按通路名排列，同一报告内按原文出现顺序排列。显式发现标题及其正文在交接中作为一个范围，
 只有定位行的所有范围均归属于同一个已显示项、且该行无分歧时，才把它折叠为额外位置。
+只有文件名的引用、以及一席在相邻行留下多条独立标题的定位，保留各席各自的原文锚点，供宿主判断是否相关。
 完整 `handoff.json` 以 `extra_locations` 指向这些定位行，简版显示 `extra_locations_count`。
 `omitted_findings` 统计首屏未显示的定位发现组。`unaligned_count` 另计全部未定位项，
 `top_unaligned` 优先展示标题形式的摘要，至多 3 条。`omitted_unaligned` 统计未显示的条目。
 `read_full_recommended` 为真时，按 `read_full_reasons` 打开同代的 `findings` 或
 `reports`。零席时 `reports` 为 `null`，可读取 `findings` 和派发状态。
 缺席、失败、漏显定位项、出现未定位项，以及席位交付了正文但未提取出定位项，都触发此提示。
+有未被发现索引覆盖的文字时提示 `uncovered_prose`，由读取者判断这些内容是否需要核验。
 使用 `--since-run` 时，`delta_unreported_count` 与 `delta_ambiguous_count` 任一非零也会触发。
 这些字段在字节预算压缩后仍保留。报告中无位置、无标记的自然语言结论可能未进入索引，合入结论仍需查原文。
+
+需要核验某一项时，可用简版返回的 `handoff` 路径和 `finding_id` 读取原文片段。
+
+```sh
+multi-ai handoff show reviews/runs/RUN_UUID/handoff.json \
+  --finding FINDING_ID --max-bytes 1536 --json
+```
+
+该命令离线读取指定分代，完整及部分成功的分代均可使用。`excerpts` 中的 `report` 相对分代目录，
+`byte_start` 和 `byte_end` 是报告原文区间。默认输出 JSON，`--max-bytes` 取值 512 至 16384，
+包含整个 stdout JSON 的转义与行末换行。`truncated` 和 `omitted_excerpts` 提示正文被截断或有片段未显示。
+先为各席首段留正文，再考虑附带片段。短片段完整容纳后，剩余空间供其他片段使用。
+读取器校验索引及报告哈希。旧代缺少锚点或一个旧 ID 对应多条记录时，请回读该代的原报告。
 
 把本轮模板复制到可编辑位置，只填已经核验的行。下面的命令复用现有报告哈希校验：
 
@@ -237,7 +253,9 @@ multi-ai feedback --batch reviews/runs/RUN_UUID/reports --from reviewed.tsv
 「本轮未重报」需要宿主区分修复与漏报。
 中文摘要按连续汉字的相邻二字组合参与相似度计算。两轮已核查到不同源码片段时，同一行只能凭
 相似描述建立关联。若只依据同位置，展示「同位置有基线发现，待核对」。
-如果宿主已核验某个基线 finding 为误报，可重复传 `--prior-fp FINDING_ID`。有源码或相似描述支撑
+定位发现和未定位发现各有同代唯一的 `finding_id`。索引中的 `anchors` 指向报告文件名和原文 UTF-8 字节区间。
+如果宿主已核验某个基线定位发现为误报，可重复传 `--prior-fp FINDING_ID`。旧代 ID 若对应多条记录，会拒绝该参数。
+有源码或相似描述支撑
 的匹配才会展示旧误报提示。若相近位置的源码片段已改变，标为「源码片段已改动，历史误报需重新核对」。跨轮数据留在本地处理，发送的评审 prompt 不含旧发现与旧裁决。
 相同文件在不同轮次的证据身份可核验，匹配结果仍只是核验线索。
 

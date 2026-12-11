@@ -1506,7 +1506,11 @@ esac"#,
     assert_eq!(next_brief["delta_unreported_count"], 1);
     assert_eq!(
         next_brief["read_full_reasons"],
-        json!(["unaligned_findings", "baseline_delta_attention"])
+        json!([
+            "unaligned_findings",
+            "uncovered_prose",
+            "baseline_delta_attention"
+        ])
     );
     assert_eq!(
         next_brief["top_unaligned"][0]["summary"],
@@ -1669,6 +1673,404 @@ REPORT"#,
             .iter()
             .any(|row| row["location"] == "src/b.rs:20")
     );
+}
+
+#[test]
+fn review_handoff_indexes_original_ranges_and_rejects_ambiguous_legacy_ids() {
+    let temp = tempfile::tempdir().unwrap();
+    let response = script(temp.path(), "fake", "printf x >> calls\ncat report.md");
+    let f = Fixture::new(json!([make_route(
+        "fixture", "wallet", 1, &response, "stdout"
+    )]));
+    let first = "### [P1] 同一个通用标题\r\n\r\n事务恢复🧪证据 src/logic.rs:7。";
+    let second = "### [P1] 同一个通用标题\r\n\r\n列表过滤证据 src/logic.rs:7。";
+    let unaligned = "### [P0] 架构阻断\r\n\r\n这里没有源码定位。";
+    let raw = format!("未经索引的全局约束。\r\n\r\n{first}\r\n\r\n{second}\r\n\r\n{unaligned}");
+    fs::write(f.cwd.join("report.md"), &raw).unwrap();
+    let run = |extra: &[&str]| {
+        f.command()
+            .args([
+                "review",
+                "case",
+                "--only",
+                "fixture",
+                "--no-quota",
+                "--outdir",
+                "out",
+                "--format",
+                "brief",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let output = run(&[]);
+    ok(&output);
+    let brief: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let manifest_path = Path::new(brief["handoff"].as_str().unwrap());
+    let generation = manifest_path.parent().unwrap();
+    let index_path = generation.join("findings.json");
+    let mut index = value(&index_path);
+    let body = fs::read_to_string(generation.join("reports/fixture.md")).unwrap();
+    assert_eq!(body, raw);
+    let entries = [&index["rows"][0], &index["rows"][1], &index["unaligned"][0]];
+    let mut ids = std::collections::BTreeSet::new();
+    for (entry, expected) in entries.into_iter().zip([first, second, unaligned]) {
+        assert!(ids.insert(entry["finding_id"].as_str().unwrap()));
+        let anchor = &entry["anchors"][0];
+        let start = anchor["byte_start"].as_u64().unwrap() as usize;
+        let end = anchor["byte_end"].as_u64().unwrap() as usize;
+        assert_eq!(anchor["seat"], "fixture");
+        assert_eq!(body.get(start..end), Some(expected));
+    }
+    assert_eq!(
+        brief["top_unaligned"][0]["finding_id"],
+        index["unaligned"][0]["finding_id"]
+    );
+    assert_eq!(
+        brief["read_full_reasons"],
+        json!(["unaligned_findings", "uncovered_prose"])
+    );
+
+    // Model an old generation with IDs that cannot uniquely address an index row.
+    index.as_object_mut().unwrap().remove("anchor_schema");
+    for row in index["rows"].as_array_mut().unwrap() {
+        row["finding_id"] = json!("duplicate");
+        row.as_object_mut().unwrap().remove("anchors");
+    }
+    let bytes = serde_json::to_vec(&index).unwrap();
+    fs::write(&index_path, &bytes).unwrap();
+    let mut manifest = value(manifest_path);
+    manifest["artifacts"]["findings.json"]["sha256"] = json!(multi_ai::runtime::sha256(&bytes));
+    fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let run_id = brief["run_id"].as_str().unwrap();
+    let rejected = run(&["--since-run", run_id, "--prior-fp", "duplicate"]);
+    failure(&rejected);
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("ambiguous in the baseline"));
+    assert_eq!(fs::read_to_string(f.cwd.join("calls")).unwrap(), "x");
+    ok(&run(&["--since-run", run_id]));
+}
+
+#[test]
+fn handoff_show_reads_partial_generation_and_checks_hashes_within_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let first = script(temp.path(), "first", "cat first.md");
+    let second = script(temp.path(), "second", "cat second.md");
+    let broken = script(temp.path(), "broken", "printf 'fixture failed' >&2; exit 1");
+    let f = Fixture::new(json!([
+        make_route("first", "one", 1, &first, "stdout"),
+        make_route("second", "two", 2, &second, "stdout"),
+        make_route("broken", "three", 3, &broken, "stdout"),
+    ]));
+    let detail = "事务🧪 \"引号\" \\ 证据\u{1}\r\n".repeat(350);
+    fs::write(f.cwd.join("first.md"), format!(
+        "## CONFIRMED src/logic.rs:7\r\n\r\n{detail}\r\n## CONFIRMED 架构风险\r\n\r\n没有源码行号。"
+    )).unwrap();
+    fs::write(
+        f.cwd.join("second.md"),
+        "## REFUTED src/logic.rs:7\n\n第二席的原文。",
+    )
+    .unwrap();
+    let review = f.run(&[
+        "review",
+        "case",
+        "--only",
+        "first",
+        "second",
+        "broken",
+        "--no-quota",
+        "--outdir",
+        "out",
+        "--format",
+        "brief",
+    ]);
+    failure(&review);
+    let brief: Value = serde_json::from_slice(&review.stdout).unwrap();
+    let manifest_path = Path::new(brief["handoff"].as_str().unwrap());
+    let generation = manifest_path.parent().unwrap();
+    let finding = brief["top_findings"][0]["finding_id"].as_str().unwrap();
+    let unaligned = brief["top_unaligned"][0]["finding_id"].as_str().unwrap();
+    fs::write(
+        f.config.join("routes.json"),
+        "this route configuration is invalid",
+    )
+    .unwrap();
+    let show = |id: &str, budget: &str| {
+        f.run(&[
+            "handoff",
+            "show",
+            manifest_path.to_str().unwrap(),
+            "--finding",
+            id,
+            "--max-bytes",
+            budget,
+            "--json",
+        ])
+    };
+    let output = show(finding, "1536");
+    ok(&output);
+    assert!(output.stdout.len() <= 1536);
+    let shown: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(shown["generation_status"], "partial");
+    assert_eq!(shown["complete_seats"], 2);
+    assert_eq!(shown["target_seats"], 3);
+    let excerpts = shown["excerpts"].as_array().unwrap();
+    assert_eq!(excerpts.len(), 2);
+    assert_eq!(excerpts[0]["seat"], "first");
+    assert_eq!(excerpts[0]["truncated"], true);
+    assert!(excerpts[0]["excerpt"].as_str().unwrap().contains("事务🧪"));
+    assert_eq!(
+        excerpts[1]["excerpt"],
+        "## REFUTED src/logic.rs:7\n\n第二席的原文。"
+    );
+    assert_eq!(excerpts[1]["truncated"], false);
+    let compact = show(finding, "512");
+    ok(&compact);
+    assert!(compact.stdout.len() <= 512);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&compact.stdout).unwrap()["truncated"],
+        true
+    );
+    let unlocated = show(unaligned, "1536");
+    ok(&unlocated);
+    let unlocated: Value = serde_json::from_slice(&unlocated.stdout).unwrap();
+    assert_eq!(unlocated["entry_type"], "unaligned");
+    assert_eq!(
+        unlocated["excerpts"][0]["excerpt"],
+        "## CONFIRMED 架构风险\r\n\r\n没有源码行号。"
+    );
+
+    let error_code = |output: &Output| {
+        failure(output);
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["error"]["code"].clone()
+    };
+    assert_eq!(error_code(&show("missing", "1536")), "FINDING_NOT_FOUND");
+    assert_eq!(
+        error_code(&f.run(&["handoff", "show", "out/handoff.json", "--finding", finding])),
+        "INVALID_GENERATION"
+    );
+    let index_path = generation.join("findings.json");
+    let mut index = fs::OpenOptions::new()
+        .append(true)
+        .open(&index_path)
+        .unwrap();
+    std::io::Write::write_all(&mut index, b"\n").unwrap();
+    assert_eq!(error_code(&show(finding, "1536")), "ARTIFACT_HASH_MISMATCH");
+    let mut bytes = fs::read(&index_path).unwrap();
+    bytes.pop();
+    fs::write(index_path, bytes).unwrap();
+    fs::write(generation.join("reports/first.md"), "modified report").unwrap();
+    assert_eq!(error_code(&show(finding, "1536")), "REPORT_HASH_MISMATCH");
+}
+
+#[test]
+fn handoff_show_keeps_fenced_reproduction_and_trailing_evidence_together() {
+    let temp = tempfile::tempdir().unwrap();
+    let response = script(temp.path(), "fake", "cat report.md");
+    let f = Fixture::new(json!([make_route(
+        "fixture", "wallet", 1, &response, "stdout"
+    )]));
+    let cases = [
+        "### [P1] 执行顺序\r\n\r\n复现脚本：\r\n````sh\r\n# 模拟并发修改🧪\r\n```\r\n| ignored separator\r\n\r\n./run.sh\r\n````\r\n\r\n问题位于 src/cli.rs:578，需在取锁后执行。",
+        "### [P1] 验证状态\r\n\r\nsrc/verify.rs:30 下例包含标题符号。\r\n~~~sh\r\n## 模拟输出\r\n| 记录 |\r\n~~~~\r\n\r\n复现的结果仍需核对。",
+        "### [P1] 残缺围栏 src/cli.rs:900\r\n~~~sh\r\nsome output",
+        "### [P1] 残缺围栏后的独立发现 src/config.rs:70",
+    ];
+    fs::write(f.cwd.join("report.md"), cases.join("\r\n\r\n")).unwrap();
+    let review = f.run(&[
+        "review",
+        "case",
+        "--only",
+        "fixture",
+        "--no-quota",
+        "--outdir",
+        "out",
+        "--format",
+        "brief",
+    ]);
+    ok(&review);
+    let brief: Value = serde_json::from_slice(&review.stdout).unwrap();
+    let manifest = brief["handoff"].as_str().unwrap();
+    let index = value(&Path::new(manifest).with_file_name("findings.json"));
+    let rows = index["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), cases.len());
+    assert_eq!(index["unaligned"], json!([]));
+    for expected in cases {
+        let title = expected.lines().next().unwrap();
+        let row = rows.iter().find(|row| row["summary"] == title).unwrap();
+        let out = f.run(&[
+            "handoff",
+            "show",
+            manifest,
+            "--finding",
+            row["finding_id"].as_str().unwrap(),
+        ]);
+        ok(&out);
+        let shown: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(shown["excerpts"][0]["excerpt"], expected);
+        assert_eq!(shown["truncated"], false);
+    }
+}
+
+#[test]
+fn shrinking_a_handoff_warns_about_top_level_reports_and_keeps_same_generation_inputs() {
+    let temp = tempfile::tempdir().unwrap();
+    let response = script(temp.path(), "fake", "printf '## CONFIRMED src/a.rs:10\n'");
+    let f = Fixture::new(json!([
+        make_route("first", "one", 1, &response, "stdout"),
+        make_route("second", "two", 2, &response, "stdout")
+    ]));
+    let review = |routes: &[&str]| {
+        f.command()
+            .args([
+                "review",
+                "case",
+                "--no-quota",
+                "--outdir",
+                "out",
+                "--format",
+                "brief",
+                "--only",
+            ])
+            .args(routes)
+            .output()
+            .unwrap()
+    };
+    let first = review(&["first", "second"]);
+    ok(&first);
+    let root = f.cwd.join("out");
+    let old_projection = fs::read(root.join("second.md")).unwrap();
+    fs::write(root.join("notes.md"), "user notes").unwrap();
+    let second = review(&["first"]);
+    ok(&second);
+    assert!(String::from_utf8_lossy(&second.stderr).contains("本轮分代的 reports/"));
+    assert_eq!(
+        value(&root.join("dispatch.json"))["compatibility_projection_has_extra_markdown"],
+        true
+    );
+    let brief: Value = serde_json::from_slice(&second.stdout).unwrap();
+    let reports = Path::new(brief["handoff"].as_str().unwrap()).with_file_name("reports");
+    assert!(reports.join("first.md").is_file());
+    assert!(!reports.join("second.md").exists());
+    assert_eq!(fs::read(root.join("second.md")).unwrap(), old_projection);
+    assert_eq!(
+        fs::read_to_string(root.join("notes.md")).unwrap(),
+        "user notes"
+    );
+}
+
+#[test]
+fn handoff_show_rejects_legacy_ambiguity_bad_ranges_and_symlinked_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let response = script(temp.path(), "fake", "printf x >> calls\ncat report.md");
+    let f = Fixture::new(json!([make_route(
+        "fixture", "wallet", 1, &response, "stdout"
+    )]));
+    fs::create_dir(f.cwd.join("out")).unwrap();
+    std::os::unix::fs::symlink(f.cwd.join("out"), f.cwd.join("alias")).unwrap();
+    let body = "## CONFIRMED src/logic.rs:7\r\n\r\n这是一条发现。";
+    fs::write(f.cwd.join("report.md"), body).unwrap();
+    let output = f.run(&[
+        "review",
+        "case",
+        "--only",
+        "fixture",
+        "--no-quota",
+        "--outdir",
+        "alias",
+        "--format",
+        "brief",
+    ]);
+    ok(&output);
+    let brief: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let manifest_path = Path::new(brief["handoff"].as_str().unwrap());
+    let generation = manifest_path.parent().unwrap();
+    let index_path = generation.join("findings.json");
+    let mut manifest = value(manifest_path);
+    let original = value(&index_path);
+    let finding = original["rows"][0]["finding_id"].as_str().unwrap();
+    let through_alias = f
+        .cwd
+        .join("alias/runs")
+        .join(brief["run_id"].as_str().unwrap())
+        .join("handoff.json");
+    ok(&f.run(&[
+        "handoff",
+        "show",
+        through_alias.to_str().unwrap(),
+        "--finding",
+        finding,
+    ]));
+    for extra in [["--finding", "duplicate"], ["--unknown-option", "value"]] {
+        let out = f
+            .command()
+            .args([
+                "handoff",
+                "show",
+                manifest_path.to_str().unwrap(),
+                "--finding",
+                finding,
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+    }
+    let no_baseline = f.run(&["review", "case", "--outdir", "out", "--prior-fp", finding]);
+    assert_eq!(no_baseline.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&no_baseline.stderr).contains("--prior-fp requires --since-run")
+    );
+    let show_error = || {
+        let output = f.run(&[
+            "handoff",
+            "show",
+            manifest_path.to_str().unwrap(),
+            "--finding",
+            finding,
+        ]);
+        failure(&output);
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["error"]["code"].clone()
+    };
+    let mut write_index = |index: &Value| {
+        let bytes = serde_json::to_vec(index).unwrap();
+        fs::write(&index_path, &bytes).unwrap();
+        manifest["artifacts"]["findings.json"]["sha256"] = json!(multi_ai::runtime::sha256(&bytes));
+        fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    };
+    let mut index = original.clone();
+    index.as_object_mut().unwrap().remove("anchor_schema");
+    index["rows"][0].as_object_mut().unwrap().remove("anchors");
+    write_index(&index);
+    assert_eq!(show_error(), "ANCHORS_UNAVAILABLE");
+    let dupe = index["rows"][0].clone();
+    index["rows"].as_array_mut().unwrap().push(dupe);
+    write_index(&index);
+    assert_eq!(show_error(), "AMBIGUOUS_FINDING_ID");
+
+    let mut index = original.clone();
+    index["rows"][0]["anchors"][0]["byte_start"] = json!(body.find('这').unwrap() + 1);
+    write_index(&index);
+    assert_eq!(show_error(), "INVALID_ANCHOR_SPAN");
+
+    let runs = generation.parent().unwrap();
+    let moved = f.cwd.join("moved-runs");
+    fs::rename(runs, &moved).unwrap();
+    std::os::unix::fs::symlink(moved, runs).unwrap();
+    assert_eq!(show_error(), "INVALID_GENERATION");
+    let baseline = f.run(&[
+        "review",
+        "case",
+        "--only",
+        "fixture",
+        "--no-quota",
+        "--outdir",
+        "out",
+        "--since-run",
+        brief["run_id"].as_str().unwrap(),
+    ]);
+    failure(&baseline);
+    assert_eq!(fs::read_to_string(f.cwd.join("calls")).unwrap(), "x");
 }
 
 #[test]
