@@ -18,7 +18,7 @@ package_name="multi-ai-$version-aarch64-apple-darwin"
 mkdir -p "$repo_dir/dist"
 stage=$(mktemp -d "$repo_dir/dist/.package-XXXXXX")
 trap 'rm -rf "$stage"' 0 INT TERM
-mkdir -p "$stage/$package_name/bin" "$stage/$package_name/docs" "$stage/$package_name/integration/skills"
+mkdir -p "$stage/$package_name/scripts/benchmarks" "$stage/$package_name/bin" "$stage/$package_name/docs" "$stage/$package_name/integration/skills"
 cp -p "$binary" "$stage/$package_name/bin/multi-ai"
 cp -p "$script_dir/install.sh" "$script_dir/rollback.sh" "$script_dir/update-skills.sh" "$script_dir/rollback-skills.sh" \
   "$script_dir/install-skills.sh" "$script_dir/rollback-agent-skills.sh" "$stage/$package_name/"
@@ -27,6 +27,8 @@ cp -p "$script_dir/reclassify-implement.py" "$script_dir/backfill-codex-model.py
 cp -p "$repo_dir/README.md" "$repo_dir/README.zh-CN.md" "$repo_dir/LICENSE" "$stage/$package_name/"
 cp -p "$repo_dir/docs/REFERENCE.md" "$stage/$package_name/docs/"
 cp -p "$repo_dir/docs/COMPATIBILITY.md" "$stage/$package_name/docs/"
+cp -p "$repo_dir/docs/FEEDBACK-EVIDENCE.md" "$repo_dir/docs/IMPLEMENTATION-OUTCOMES.md" "$repo_dir/docs/PAIRED-EVALUATION.md" "$stage/$package_name/docs/"
+cp -p "$script_dir/benchmarks/keel_review_replay.py" "$script_dir/benchmarks/paired_evaluation.py" "$script_dir/benchmarks/paired_example.json" "$script_dir/benchmarks/test_paired_evaluation.py" "$stage/$package_name/scripts/benchmarks/"
 cp -p "$repo_dir/docs/AGENT-INTEGRATION.md" "$stage/$package_name/docs/"
 cp -p "$repo_dir/docs/DELEGATION.md" "$stage/$package_name/docs/"
 cp -p "$repo_dir/docs/CLI-ISOLATION.md" "$stage/$package_name/docs/"
@@ -37,6 +39,8 @@ chmod 755 "$stage/$package_name/install-skills.sh" "$stage/$package_name/rollbac
 (
   cd "$stage/$package_name"
   shasum -a 256 bin/multi-ai install.sh rollback.sh update-skills.sh rollback-skills.sh install-skills.sh rollback-agent-skills.sh README.md README.zh-CN.md LICENSE docs/REFERENCE.md docs/COMPATIBILITY.md docs/AGENT-INTEGRATION.md docs/DELEGATION.md docs/CLI-ISOLATION.md docs/VALIDATION-v0.2.md docs/TOKEN-BENCHMARK-v0.2.md \
+    docs/FEEDBACK-EVIDENCE.md docs/IMPLEMENTATION-OUTCOMES.md docs/PAIRED-EVALUATION.md \
+    scripts/benchmarks/keel_review_replay.py scripts/benchmarks/paired_evaluation.py scripts/benchmarks/paired_example.json scripts/benchmarks/test_paired_evaluation.py \
     reclassify-implement.py backfill-codex-model.py \
     integration/skills/multi-ai/SKILL.md \
     integration/skills/multi-ai/scripts/run.sh integration/skills/multi-ai/agents/openai.yaml \

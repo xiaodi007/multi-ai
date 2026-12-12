@@ -105,7 +105,9 @@ fn run_scenario(scenario: &str) {
         .unwrap();
     if scenario == "cancel" {
         let start = Instant::now();
-        while !root.join("descendant-pid").exists() && start.elapsed() < Duration::from_secs(5) {
+        // Git setup and snapshots can queue behind parallel workers. Wait for
+        // actual adapter startup before testing signal delivery and cleanup.
+        while !root.join("descendant-pid").exists() && start.elapsed() < Duration::from_secs(15) {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(
@@ -155,7 +157,14 @@ fn isolated_worker() {
     args.set("out", root.join("summary.md").to_string_lossy());
     args.set("prompt-file", root.join("task.md").to_string_lossy());
     args.set("path-prepend", root.join("bin").to_string_lossy());
-    args.set("timeout", if scenario == "timeout" { "5" } else { "10" });
+    args.set(
+        "timeout",
+        match scenario.as_str() {
+            "timeout" => "5",
+            "cancel" => "30",
+            _ => "10",
+        },
+    );
     if scenario == "allow-dirty" {
         args.flags.insert("allow-dirty".into());
     }

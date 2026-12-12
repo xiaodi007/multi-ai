@@ -713,3 +713,168 @@ fn dissent_seat_gets_the_fixed_dissent_instruction_only() {
         "glm",
     ]));
 }
+
+#[test]
+fn author_identity_uses_implementation_command_and_rejects_mismatched_manifests() {
+    let f = Fixture::new();
+    let tree = f.cwd.display().to_string();
+    fs::write(&f.ledger, json!({"event":"start","what":"delegate implement impl-cli","task_type":"billing-fix","cwd":f.cwd}).to_string()+"\n").unwrap();
+    let mut args = vec![
+        "review",
+        "case",
+        "--cwd",
+        &tree,
+        "--only",
+        "impl-cli",
+        "kimi-cli",
+        "--seats",
+        "1",
+        "--no-quota",
+        "--dry-run",
+    ];
+    let out = f.run(&args);
+    ok(&out);
+    assert_eq!(seats(&out), ["kimi-cli"]);
+    let run = f.state.join("runs/author-task");
+    fs::create_dir_all(&run).unwrap();
+    fs::write(
+        run.join("manifest.json"),
+        json!({"run_id":"another-task","command":"implement","current_status":{"family":"openai"}})
+            .to_string(),
+    )
+    .unwrap();
+    args.extend(["--author-run", "author-task"]);
+    failure(&f.run(&args));
+}
+
+#[test]
+fn unreadable_or_damaged_ledger_never_claims_a_checked_exclusion() {
+    let f = Fixture::new();
+    fs::create_dir(&f.ledger).unwrap();
+    for dir in ["unavailable", "damaged", "unknown"] {
+        if dir == "damaged" {
+            fs::remove_dir(&f.ledger).unwrap();
+            fs::write(
+                &f.ledger,
+                format!(
+                    "not-json\n{}\n",
+                    json!({"event":"start","what":"delegate implement impl-cli","cwd":f.cwd})
+                ),
+            )
+            .unwrap();
+        } else if dir == "unknown" {
+            fs::write(
+                &f.ledger,
+                format!(
+                    "{}\n",
+                    json!({"event":"start","what":"delegate implement retired-cli","cwd":f.cwd})
+                ),
+            )
+            .unwrap();
+        }
+        let out = f.run(&[
+            "review",
+            "case",
+            "--cwd",
+            ".",
+            "--no-quota",
+            "--seats",
+            "1",
+            "--outdir",
+            dir,
+            "--format",
+            "brief",
+        ]);
+        ok(&out);
+        let brief: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let report = value(&f.cwd.join(dir).join("handoff.json"));
+        for view in [&brief, &report] {
+            assert_eq!(
+                view["workspace_protections"]["ledger_author_exclusion"],
+                if dir == "unknown" {
+                    "unknown_author"
+                } else {
+                    "unreadable"
+                }
+            );
+        }
+        if dir == "damaged" {
+            assert_eq!(report["excluded_families"], json!(["openai"]));
+            assert_eq!(report["seats"][0]["route"], "kimi-cli");
+        }
+    }
+}
+
+#[test]
+fn canonical_author_id_beats_a_different_routes_legacy_alias() {
+    let f = Fixture::new();
+    let config = f.config.join("routes.json");
+    let mut routes = value(&config);
+    routes[0]["legacy_id"] = json!("kimi-cli");
+    routes[1]["legacy_id"] = json!("kimi-old");
+    fs::write(&config, routes.to_string()).unwrap();
+    fs::write(
+        &f.ledger,
+        format!(
+            "{}\n",
+            json!({"event":"start","what":"delegate implement kimi-cli","cwd":f.cwd})
+        ),
+    )
+    .unwrap();
+    let out = f.run(&[
+        "review",
+        "case",
+        "--cwd",
+        ".",
+        "--no-quota",
+        "--seats",
+        "1",
+        "--dry-run",
+    ]);
+    ok(&out);
+    assert_eq!(seats(&out), ["impl-cli"]);
+    let run = f.state.join("runs/author");
+    fs::create_dir_all(&run).unwrap();
+    fs::write(
+        run.join("manifest.json"),
+        json!({"run_id":"author", "command":"implement", "current_status":{"route":"kimi-cli"}})
+            .to_string(),
+    )
+    .unwrap();
+    let out = f.run(&[
+        "review",
+        "case",
+        "--author-run",
+        "author",
+        "--no-quota",
+        "--seats",
+        "1",
+        "--dry-run",
+    ]);
+    ok(&out);
+    assert_eq!(seats(&out), ["impl-cli"]);
+}
+
+#[test]
+fn canary_alias_of_ledger_is_rejected_before_the_first_event() {
+    let f = Fixture::new();
+    let answer = r#"[{"match":"src/hidden.rs:5","expect":"private answer"}]"#;
+    fs::write(&f.ledger, answer).unwrap();
+    fs::hard_link(&f.ledger, f.cwd.join("alias.json")).unwrap();
+    for flag in ["--canary-file=alias.json", "--canary-file=../ledger.jsonl"] {
+        let out = f.run(&[
+            "review",
+            "case",
+            "--no-quota",
+            "--only",
+            "kimi-cli",
+            flag,
+            "--outdir",
+            "out",
+        ]);
+        failure(&out);
+        assert_eq!(fs::read_to_string(&f.ledger).unwrap(), answer);
+        assert!(stderr(&out).contains("--canary-file"));
+        assert!(!f.cwd.join("out").exists());
+    }
+}

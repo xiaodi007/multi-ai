@@ -2491,3 +2491,537 @@ fn failed_compatibility_projection_does_not_unpublish_the_generation() {
             .is_file()
     );
 }
+
+#[test]
+fn review_records_task_card_and_hidden_checks_per_seat_even_on_resume() {
+    let temp = tempfile::tempdir().unwrap();
+    let fake = script(
+        temp.path(),
+        "agent",
+        r#"
+case "$*" in *private-answer*|*card-17*|*known.json*) exit 19;; esac
+printf 'CONFIRMED src/item.rs:8\n'
+"#,
+    );
+    let f = Fixture::new(json!([
+        make_route("seat-a", "a", 1, &fake, "stdout"),
+        make_route("seat-b", "b", 2, &fake, "stdout")
+    ]));
+    let checks = script(
+        f.temp.path(),
+        "known.json",
+        r#"[{"match":"src/item.rs:8","expect":"真问题"},{"match":"regex:unseen","expect":"private-answer"}]"#,
+    );
+    let ledger = f.temp.path().join("ledger");
+    let mut args = vec![
+        "review",
+        "fixture",
+        "--only",
+        "seat-a",
+        "seat-b",
+        "--no-quota",
+        "--source-id",
+        "snapshot",
+        "--card",
+        "card-17",
+        "--outdir",
+        "out",
+        "--format",
+        "brief",
+        "--canary-file",
+        checks.to_str().unwrap(),
+    ];
+    for cached in [false, true] {
+        let out = f
+            .command()
+            .env("AI_LEDGER_FILE", &ledger)
+            .args(&args)
+            .output()
+            .unwrap();
+        ok(&out);
+        let brief: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let file = Path::new(brief["handoff"].as_str().unwrap());
+        let h = value(file);
+        let run = f.state.join("runs").join(h["run_id"].as_str().unwrap());
+        let m = value(&run.join("manifest.json"));
+        for obj in [&m, &h, &value(&file.with_file_name("dispatch.json"))] {
+            assert_eq!(obj["task_type"], "review");
+            assert_eq!(obj["card"], "card-17");
+        }
+        assert_eq!(h["author_run"], Value::Null);
+        assert_eq!(h["seats"].as_array().unwrap().len(), 2);
+        for seat in h["seats"].as_array().unwrap() {
+            assert_eq!(seat["task_type"], "review");
+            assert_eq!(seat["cached"], cached);
+            assert_eq!(seat["canary_hits"], 1);
+            assert_eq!(seat["canary_total"], 2);
+        }
+        assert_eq!(
+            fs::read_to_string(run.join("feedback.jsonl"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+        assert_eq!(
+            fs::read_to_string(file.with_file_name("feedback.tsv"))
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+        args.push("--resume");
+    }
+    let start: Value =
+        serde_json::from_str(fs::read_to_string(ledger).unwrap().lines().next().unwrap()).unwrap();
+    assert_eq!(start["task_type"], "review");
+    assert_eq!(start["card"], "card-17");
+    let score: Value = serde_json::from_slice(&f.run(&["scorecard", "--json"]).stdout).unwrap();
+    assert_eq!(score["cells"].as_array().unwrap().len(), 2);
+    for row in score["cells"].as_array().unwrap() {
+        assert_eq!(row["sample_count"], 1);
+        assert_eq!(row["task_type"], "review");
+        assert_eq!(row["canary_samples"], 1);
+    }
+}
+
+#[test]
+fn review_records_excludes_author_on_replacement_and_skips_failed_checks() {
+    let temp = tempfile::tempdir().unwrap();
+    let good = script(temp.path(), "good", "echo 'CONFIRMED src/a.rs:3'");
+    let fail = script(temp.path(), "bad", "echo 'quota exhausted' >&2; exit 1");
+    let mut author = make_route("author", "p0", 1, &good, "stdout");
+    author["family"] = json!("writer");
+    let f = Fixture::new(json!([
+        author,
+        make_route("fail", "p1", 2, &fail, "stdout"),
+        make_route("good", "p2", 3, &good, "stdout")
+    ]));
+    let dir = f.state.join("runs/writer-run");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("manifest.json"), json!({"run_id":"writer-run","command":"implement","reports":[],"current_status":{"family":"writer"}}).to_string()).unwrap();
+    let private = script(
+        f.temp.path(),
+        "known",
+        r#"[{"match":"src/a.rs:3","expect":"真问题"}]"#,
+    );
+    let out = f.run(&[
+        "dispatch",
+        "review changes",
+        "--only",
+        "author",
+        "fail",
+        "--fallback",
+        "author",
+        "--fallback",
+        "good",
+        "--seats",
+        "1",
+        "--cwd",
+        ".",
+        "--no-quota",
+        "--author-run",
+        "writer-run",
+        "--kind",
+        "verify",
+        "--outdir",
+        "out",
+        "--format",
+        "brief",
+        "--canary-file",
+        private.to_str().unwrap(),
+    ]);
+    ok(&out);
+    let h = value(&f.cwd.join("out/handoff.json"));
+    assert_eq!(h["task_type"], "verify");
+    assert_eq!(h["author_run"], "writer-run");
+    assert_eq!(h["excluded_families"], json!(["writer"]));
+    let seats = h["seats"].as_array().unwrap();
+    assert_eq!(seats.len(), 2);
+    assert_eq!(seats[0]["route"], "fail");
+    assert!(seats[0]["canary_total"].is_null());
+    assert_eq!(seats[1]["route"], "good");
+    assert_eq!(seats[1]["canary_hits"], 1);
+    let events = f
+        .state
+        .join("runs")
+        .join(h["run_id"].as_str().unwrap())
+        .join("feedback.jsonl");
+    assert_eq!(fs::read_to_string(events).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn review_records_partial_has_no_recall_for_failure_and_rejects_attached_answers() {
+    let temp = tempfile::tempdir().unwrap();
+    let good = script(temp.path(), "review", "echo 'CONFIRMED src/a.rs:3'");
+    let bad = script(temp.path(), "bad", "exit 1");
+    let f = Fixture::new(json!([
+        make_route("good", "a", 1, &good, "stdout"),
+        make_route("bad", "b", 2, &bad, "stdout")
+    ]));
+    let private = script(
+        f.temp.path(),
+        "answers",
+        r#"[{"match":"src/a.rs:3","expect":"真问题"}]"#,
+    );
+    let mut args = vec![
+        "review",
+        "task",
+        "--task-type",
+        "walkthrough",
+        "--no-quota",
+        "--outdir",
+        "reviews",
+        "--format",
+        "brief",
+        "--canary-file",
+        private.to_str().unwrap(),
+    ];
+    let out = f.run(&args);
+    failure(&out);
+    let brief: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let h = value(Path::new(brief["handoff"].as_str().unwrap()));
+    assert_eq!(h["task_type"], "walkthrough");
+    assert_eq!(h["status"], "partial");
+    assert_eq!(
+        h["seats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["canary_total"] == 1)
+            .count(),
+        1
+    );
+    let redirected = f
+        .command()
+        .args([
+            "review",
+            "--no-quota",
+            "--only",
+            "good",
+            "--outdir",
+            "redirected",
+            "--canary-file",
+            private.to_str().unwrap(),
+        ])
+        .stdin(fs::File::open(&private).unwrap())
+        .output()
+        .unwrap();
+    failure(&redirected);
+    assert!(String::from_utf8_lossy(&redirected.stderr).contains("must be separate"));
+    assert!(!f.cwd.join("redirected/good.md").exists());
+    fs::hard_link(private.as_path(), f.cwd.join("leak")).unwrap();
+    args.extend(["--input", "leak"]);
+    let out = f.run(&args);
+    failure(&out);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("must be separate"));
+}
+
+fn verdict_sheet(f: &Fixture, extra: &[&str]) -> (String, String) {
+    let out = f
+        .command()
+        .args([
+            "review",
+            "case",
+            "--no-quota",
+            "--outdir",
+            "out",
+            "--source-id",
+            "snapshot",
+            "--format",
+            "brief",
+        ])
+        .args(extra)
+        .output()
+        .unwrap();
+    let brief: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let handoff = brief["handoff"].as_str().unwrap();
+    let template = fs::read_to_string(Path::new(handoff).with_file_name("verdicts.tsv")).unwrap();
+    (handoff.into(), template)
+}
+fn fill_verdicts(sheet: &str, fields: impl Fn(usize, &str) -> String) -> String {
+    let mut lines = sheet.lines();
+    let mut tsv = lines.next().unwrap().to_owned() + "\n";
+    for (idx, line) in lines.enumerate() {
+        tsv.push_str(&line.split('\t').take(4).collect::<Vec<_>>().join("\t"));
+        tsv.push('\t');
+        tsv.push_str(&fields(idx, line));
+        tsv.push('\n');
+    }
+    tsv
+}
+fn verdicts(f: &Fixture, h: &str, args: &[&str]) -> Output {
+    f.command()
+        .args(["feedback", "findings", h, "--json"])
+        .args(args)
+        .output()
+        .unwrap()
+}
+fn summary(out: Output) -> Value {
+    ok(&out);
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn finding_verdicts_nine_claims_and_append_only_corrections() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent = script(tmp.path(), "agent", "cat input.md");
+    let f = Fixture::new(json!([make_route("one", "p", 1, &agent, "stdout")]));
+    let report = (1..=9)
+        .map(|i| format!("### [P1] Claim {i}\n\nsrc/file{i}.rs:5\n\n"))
+        .collect::<String>();
+    fs::write(f.cwd.join("input.md"), &report).unwrap();
+    let (h, sheet) = verdict_sheet(&f, &[]);
+    assert_eq!(sheet.lines().count(), 10);
+    for row in sheet.lines().skip(1) {
+        let parts = row.split('\t').collect::<Vec<_>>();
+        let item = summary(f.run(&["handoff", "show", &h, "--finding", parts[0]]));
+        let text = &report[parts[2].parse::<usize>().unwrap()..parts[3].parse::<usize>().unwrap()];
+        assert_eq!(item["excerpts"][0]["excerpt"], text);
+    }
+    let filled = fill_verdicts(&sheet, |i, _| {
+        format!(
+            "issue{i}\t{}\ttest {i}\t{}",
+            match i {
+                0 => "defect",
+                1 => "docs",
+                2 => "false_positive",
+                _ => "design",
+            },
+            if i == 0 { "2.5" } else { "" }
+        )
+    });
+    let file = f.cwd.join("filled.tsv");
+    fs::write(&file, &filled).unwrap();
+    let run = value(Path::new(&h))["run_id"].as_str().unwrap().to_owned();
+    let dir = f.state.join("runs").join(&run);
+    let log = dir.join("finding-verdicts.jsonl");
+    let preview = summary(verdicts(&f, &h, &["--from", "filled.tsv"]));
+    assert!(!log.exists());
+    assert_eq!(preview["counts"]["defect"], 1);
+    assert_eq!(preview["counts"]["docs"], 1);
+    assert_eq!(preview["counts"]["false_positive"], 1);
+    assert_eq!(preview["counts"]["design"], 6);
+    assert_eq!(preview["reports"]["one"]["screen_samples"], 1);
+    assert_eq!(preview["reports"]["one"]["screen_min"], 2.5);
+    let apply = ["--from", "filled.tsv", "--apply"];
+    failure(&verdicts(
+        &f,
+        &h,
+        &["--from", "filled.tsv", "--apply", "--source", "human"],
+    ));
+    failure(&verdicts(
+        &f,
+        &h,
+        &["--from", "filled.tsv", "--apply", "--source", "canary"],
+    ));
+    assert!(!log.exists());
+    assert_eq!(summary(verdicts(&f, &h, &apply))["changes"], 9);
+    let saved = fs::read(&log).unwrap();
+    assert_eq!(summary(verdicts(&f, &h, &apply))["changes"], 0);
+    assert_eq!(fs::read(&log).unwrap(), saved);
+    assert!(!dir.join("feedback.jsonl").exists());
+    // A legacy report-level correction remains authoritative for scoring.
+    let generation = Path::new(&h).parent().unwrap();
+    let reports = generation.join("reports");
+    fs::write(
+        f.cwd.join("legacy.tsv"),
+        "id\taccepted\tfalse_positive\tuncertain\tevidence\none\t2\t1\t\told feedback\n",
+    )
+    .unwrap();
+    ok(&f.run(&[
+        "feedback",
+        "--batch",
+        reports.to_str().unwrap(),
+        "--from",
+        "legacy.tsv",
+    ]));
+    let score = || summary(f.run(&["scorecard", "--json"]))["cells"][0].clone();
+    let before = score();
+    assert_eq!(before["accepted"], 2);
+    assert_eq!(before["verified_samples"], 1);
+    for invalid in [
+        filled.replace("2.5", "NaN"),
+        filled.replace("defect", "test").replace("design", "bad"),
+        filled.replacen(&run, "old", 1),
+        format!("{filled}{}\n", filled.lines().nth(1).unwrap()),
+    ] {
+        fs::write(&file, invalid).unwrap();
+        failure(&verdicts(&f, &h, &apply));
+        assert_eq!(fs::read(&log).unwrap(), saved);
+    }
+    fs::write(&file, filled.replace("false_positive", "pending")).unwrap();
+    // The history must still fit the reader after a correction. A damaged
+    // final delimiter must never join two JSON objects on the same line.
+    let mut full = saved[..saved.len() - 1].to_vec();
+    full.resize(32 * 1024 * 1024 - 1, b' ');
+    full.push(b'\n');
+    for invalid in [&full[..], &saved[..saved.len() - 1]] {
+        fs::write(&log, invalid).unwrap();
+        failure(&verdicts(&f, &h, &["--from", "filled.tsv"]));
+        failure(&verdicts(&f, &h, &apply));
+        assert!(fs::read(&log).unwrap() == invalid);
+    }
+    fs::write(&log, &saved).unwrap();
+    let changed = summary(verdicts(&f, &h, &apply));
+    assert_eq!(changed["changes"], 1);
+    assert_eq!(changed["counts"]["pending"], 1);
+    assert_eq!(changed["counts"]["false_positive"], 0);
+    assert!(fs::read(&log).unwrap().starts_with(&saved));
+    assert_eq!(score(), before);
+    let reviewed = summary(verdicts(
+        &f,
+        &h,
+        &[
+            "--from",
+            "filled.tsv",
+            "--apply",
+            "--source",
+            "human",
+            "--human-confirmed",
+        ],
+    ));
+    assert_eq!(reviewed["issues"]["issue0"][0]["source"], "human");
+    assert_eq!(score(), before);
+    let (other, _) = verdict_sheet(&f, &[]);
+    failure(&verdicts(&f, &other, &apply));
+    fs::write(
+        Path::new(&h).with_file_name("reports").join("one.md"),
+        "tampered",
+    )
+    .unwrap();
+    failure(&verdicts(&f, &h, &apply));
+    failure(&verdicts(&f, &h, &[]));
+}
+
+#[test]
+fn finding_verdicts_deduplicate_issue_and_keep_each_seat_and_cache_separate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let one = script(tmp.path(), "one", "echo 'CONFIRMED src/a.rs:1'");
+    let two = script(
+        tmp.path(),
+        "two",
+        "printf 'CONFIRMED src/a.rs:1\\n\\nCONFIRMED src/b.rs:7\\n'",
+    );
+    let f = Fixture::new(json!([
+        make_route("first", "p1", 1, &one, "stdout"),
+        make_route("second", "p2", 2, &two, "stdout")
+    ]));
+    let (h, sheet) = verdict_sheet(&f, &[]);
+    assert_eq!(sheet.lines().count(), 4);
+    let tsv = fill_verdicts(&sheet, |_, line| {
+        let fields: Vec<_> = line.split('\t').collect();
+        let body = fs::read_to_string(
+            Path::new(&h)
+                .with_file_name("reports")
+                .join(format!("{}.md", fields[1])),
+        )
+        .unwrap();
+        let claim = &body[fields[2].parse::<usize>().unwrap()..fields[3].parse::<usize>().unwrap()];
+        if claim.contains("b.rs") {
+            "extra\ttest\tfailing case\t".into()
+        } else {
+            "shared\tdefect\treproducer\t".into()
+        }
+    });
+    fs::write(f.cwd.join("filled.tsv"), tsv).unwrap();
+    let v = summary(verdicts(&f, &h, &["--from", "filled.tsv", "--apply"]));
+    assert_eq!(v["counts"]["defect"], 1);
+    assert_eq!(v["issues"]["shared"].as_array().unwrap().len(), 2);
+    assert_eq!(v["reports"]["first"]["counts"]["defect"], 1);
+    assert_eq!(v["reports"]["second"]["counts"]["defect"], 1);
+    assert_eq!(v["reports"]["second"]["unique_useful"], json!(["extra"]));
+    assert!(v["reports"]["second"]["screen_min"].is_null());
+    let (cached, tpl) = verdict_sheet(&f, &["--resume"]);
+    assert_eq!(tpl.lines().count(), 1);
+    let reuse = summary(verdicts(&f, &cached, &[]));
+    assert_eq!(reuse["reused_reports"].as_array().unwrap().len(), 2);
+    assert_eq!(reuse["counts"]["defect"], 0);
+    let (partial, tpl) = verdict_sheet(&f, &["--seats", "3"]);
+    assert_eq!(value(Path::new(&partial))["status"], "partial");
+    fs::write(
+        f.cwd.join("partial.tsv"),
+        fill_verdicts(&tpl, |i, _| format!("i{i}\tpending\tneeds reproduction\t")),
+    )
+    .unwrap();
+    assert_eq!(
+        summary(verdicts(
+            &f,
+            &partial,
+            &["--from", "partial.tsv", "--apply"]
+        ))["changes"],
+        3
+    );
+}
+
+#[test]
+fn hidden_answers_cannot_be_managed_outputs_even_when_attached_as_a_copy() {
+    let temp = tempfile::tempdir().unwrap();
+    let sentinel = temp.path().join("called");
+    let fake = script(
+        temp.path(),
+        "fake",
+        &format!("touch '{}'; echo accepted", sentinel.display()),
+    );
+    let f = Fixture::new(json!([make_route("good", "a", 1, &fake, "stdout")]));
+    let answers = r#"[{"match":"src/a.rs:3","expect":"private-answer"}]"#;
+    fs::create_dir(f.cwd.join("out")).unwrap();
+    fs::write(f.cwd.join("copy.json"), answers).unwrap();
+    for path in [
+        "out/dispatch.json",
+        "out/handoff.json",
+        "out/good.md",
+        "result.md",
+        "result.md.status.json",
+        "result.md.partial",
+        "result.md.cache.json",
+    ] {
+        fs::write(f.cwd.join(path), answers).unwrap();
+        let mut cmd = f.command();
+        if path.starts_with("out/") {
+            cmd.args([
+                "review",
+                "case",
+                "--only",
+                "good",
+                "--outdir",
+                "out",
+                "--no-quota",
+            ]);
+        } else {
+            cmd.args(["run", "good", "case", "--out", "result.md"]);
+        }
+        if path.ends_with("dispatch.json") {
+            cmd.args(["--input", "copy.json"]);
+        }
+        let out = cmd.args(["--canary-file", path]).output().unwrap();
+        failure(&out);
+        assert_eq!(
+            fs::read_to_string(f.cwd.join(path)).unwrap(),
+            answers,
+            "{path}"
+        );
+        assert!(!sentinel.exists(), "{path}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("--canary-file"),
+            "{path}"
+        );
+    }
+    fs::write(f.cwd.join("known.json"), answers).unwrap();
+    fs::hard_link(f.cwd.join("known.json"), f.cwd.join("alias.status.json")).unwrap();
+    let out = f.run(&[
+        "run",
+        "good",
+        "case",
+        "--out",
+        "alias",
+        "--canary-file",
+        "known.json",
+    ]);
+    failure(&out);
+    assert!(!sentinel.exists());
+    assert_eq!(
+        fs::read_to_string(f.cwd.join("alias.status.json")).unwrap(),
+        answers
+    );
+}

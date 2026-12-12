@@ -3,7 +3,10 @@ use serde_json::{Value, json};
 use std::{env, fs::OpenOptions, io::Write, path::PathBuf, process::Command};
 
 pub(crate) fn tracked(command: &str) -> bool {
-    matches!(command, "delegate" | "batch" | "review" | "run" | "verify")
+    matches!(
+        command,
+        "delegate" | "batch" | "review" | "dispatch" | "run" | "verify"
+    )
 }
 
 pub(crate) fn ledger_file() -> Option<PathBuf> {
@@ -144,18 +147,19 @@ fn git(cwd: &PathBuf, args: &[&str]) -> String {
 }
 
 impl Ledger {
-    pub(crate) fn start(argv: &[String]) -> Option<Self> {
+    pub(crate) fn start(argv: &[String]) -> anyhow::Result<Option<Self>> {
         let executable = argv
             .first()
             .and_then(|s| std::path::Path::new(s).file_name());
         if executable.is_some_and(|v| v == "llm-run") {
-            return None;
+            return Ok(None);
         }
-        let command = argv.get(1)?;
-        if !tracked(command) {
-            return None;
-        }
-        let file = ledger_file()?;
+        let Some(command) = argv.get(1).filter(|cmd| tracked(cmd)) else {
+            return Ok(None);
+        };
+        let Some(file) = ledger_file() else {
+            return Ok(None);
+        };
         // Read metadata even when the command will subsequently fail argument validation.
         let option = |name: &str| -> Option<String> {
             let key = format!("--{name}");
@@ -173,6 +177,16 @@ impl Ledger {
             }
             found
         };
+        // This append precedes OutputContext and normal argument validation.
+        if let Some(hidden) = option("canary-file").map(PathBuf::from) {
+            use std::os::unix::fs::MetadataExt;
+            if hidden == file
+                || matches!((hidden.metadata(), file.metadata()), (Ok(a), Ok(b))
+                    if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+            {
+                anyhow::bail!("--canary-file must be separate from AI_LEDGER_FILE");
+            }
+        }
         let cwd = env::current_dir()
             .unwrap_or_default()
             .join(option("cwd").unwrap_or_default());
@@ -190,20 +204,8 @@ impl Ledger {
                 .unwrap_or_default(),
         };
         let parsed = crate::args::Args::parse(&argv[2..]).unwrap_or_default();
-        let task_type = option("task-type").or_else(|| match command.as_str() {
-            "delegate"
-                if parsed
-                    .positional
-                    .first()
-                    .or_else(|| argv.get(2))
-                    .is_some_and(|v| v == "implement") =>
-            {
-                Some("implement".into())
-            }
-            "review" => Some("review".into()),
-            "verify" => Some("verify".into()),
-            _ => None,
-        });
+        let task_type =
+            option("task-type").or_else(|| parsed.task_type(command).map(str::to_owned));
         let host = hostname();
         let what = std::iter::once(command.as_str())
             .chain(parsed.positional.iter().map(String::as_str))
@@ -217,7 +219,7 @@ impl Ledger {
             event["card"] = json!(card);
         }
         ledger.append(event);
-        Some(ledger)
+        Ok(Some(ledger))
     }
 
     pub(crate) fn finish(self, exit: i32) {

@@ -46,6 +46,7 @@ class Generation:
     handoff: Path
     index: dict
     reports: dict
+    brief: dict = None
 
     @classmethod
     def load(cls, handoff):
@@ -142,6 +143,7 @@ def replay_reports(binary, root, reports, sources):
     require(brief["workspace_protections"]["source_grounding"] == "checked", "replay lacks Git source grounding")
     generation = Generation.load(output / "runs" / brief["run_id"] / "handoff.json")
     require(generation.reports == reports, f"offline review changed report bytes: {root.name}")
+    generation.brief = brief
     return generation, len(result.stdout), env
 
 
@@ -183,6 +185,7 @@ def check_budget(binary, sample, budget, cwd, env):
             truncated.append(finding)
         sizes.append(len(result.stdout))
     return {"budget": budget, "readbacks": len(sizes), "peak_bytes": max(sizes, default=0),
+            "total_bytes": sum(sizes),
             "truncated_ids": truncated}
 
 
@@ -206,6 +209,28 @@ def check_frozen(binary, frozen, root):
         for name in read_json(frozen / "provenance.json")["snapshot_source_sha256"]
     }
     replay, brief_bytes, env = replay_reports(binary, root, sample.reports, sources)
+    reparsed_spans = {anchor_key(a) for _, row in replay.entries() for a in row["anchors"]}
+    missing_spans = sum(not any(seat == new_seat and lo <= start and end <= hi
+                                for new_seat, lo, hi in reparsed_spans)
+                        for seat, start, end in set(anchors))
+    # New rows can split a previously aggregated entry. Compare original
+    # citations separately so a changed denominator cannot hide lost evidence.
+    def representatives(generation):
+        locations = {(row["path"], row["start_line"]) for row in generation.index["rows"]}
+        grounded = {(row["path"], row["start_line"]) for row in generation.index["rows"]
+                    if row["ungrounded"] is False}
+        return locations, grounded
+
+    previous, before = representatives(sample)
+    current, after = representatives(replay)
+    recovered = lost = missing_locations = 0
+    for location in previous:
+        matches = [new for new in replay.index["rows"]
+                   if any((c["path"], c["line"]) == location for c in new["citations"])]
+        missing_locations += not matches
+        verified = any(new["ungrounded"] is False for new in matches)
+        recovered += location not in before and verified
+        lost += location in before and not verified
     budgets = [check_budget(binary, sample, budget, root, env) for budget in READBACK_BUDGETS]
     require(not budgets[-1]["truncated_ids"], "maximum budget no longer contains the complete frozen spans")
 
@@ -234,6 +259,17 @@ def check_frozen(binary, frozen, root):
             "unaligned": len(replay.index["unaligned"]),
             "conflicts": sum(row["kind"] == "结论相反" for row in replay.index["rows"]),
             "ungrounded": sum(row["ungrounded"] is True for row in replay.index["rows"]),
+            "unique_spans": len(reparsed_spans),
+            "distinct_citations": len({(c["path"], c["line"]) for row in replay.index["rows"]
+                                       for c in row["citations"]}),
+            "previous_distinct_locations": len(previous),
+            "previous_distinct_grounded": len(before),
+            "current_distinct_locations": len(current),
+            "current_distinct_grounded": len(after),
+            "previous_spans_not_contained": missing_spans,
+            "previous_locations_missing": missing_locations,
+            "previous_grounding_lost": lost,
+            "previous_grounding_gained": recovered,
         },
     }
 
@@ -274,8 +310,36 @@ def paired_cases(binary, root):
         and r["ungrounded"] is False and r["source_span_sha256"] == digest(QUERY_SOURCE.splitlines()[3])
         for r in paired
     )
+    mixed = review("ambiguous-and-full", "CONFIRMED drawers.tsx:4",
+                   "REFUTED apps/purchase/drawers.tsx:4",
+                   {name: QUERY_SOURCE for name in ("apps/purchase/drawers.tsx", "apps/inventory/drawers.tsx")})
+    require(len(mixed) == 2 and not any(r["kind"] == "结论相反" for r in mixed)
+            and any(r["location"] == "drawers.tsx:4" and r["ungrounded"] is True for r in mixed),
+            "control failed: explicit path absorbed an ambiguous basename")
+    distinct = review("different-claims", "### [P1] CONFIRMED duplicate request\n\nsrc/query.ts:4",
+                      "### [P1] REFUTED invalid cookie\n\nsrc/query.ts:4",
+                      {"src/query.ts": QUERY_SOURCE})
+    require(len(distinct) == 2 and all(len(r["anchors"]) == 1 for r in distinct),
+            "control failed: different claims at the same location must retain separate evidence")
+    contradictory = review("one-seat-conflict",
+                           "| src/query.ts:4 | CONFIRMED | lock leak |\n| src/query.ts:4 | REFUTED | lock leak |",
+                           "无关联发现。", {"src/query.ts": QUERY_SOURCE})
+    require(len(contradictory) == 2 and {r["verdicts"]["seat-a"] for r in contradictory} == {True, False},
+            "control failed: same seat overwritten its earlier verdict")
+    source = "### [P1] 复现\r\n\r\n```text\r\nsrc/query.ts:4 REFUTED\r\n```\r\n\r\n判定：CONFIRMED\r\n"
+    long_report = (source + '🧪证据 "引号"\r\n' * 250 + "完整尾段。").encode("utf-8")
+    sample, _, env = replay_reports(binary, root / "unicode",
+                                    {"seat-a": long_report, "seat-b": b"Other."},
+                                    {"src/query.ts": QUERY_SOURCE})
+    require(len(sample.index["rows"]) == 1 and sample.index["rows"][0]["verdicts"]["seat-a"] is True,
+            "control failed: fenced verdict changed an explicit decision")
+    reads = [check_budget(binary, sample, budget, root, env) for budget in READBACK_BUDGETS]
+    require(reads[0]["truncated_ids"] and not reads[-1]["truncated_ids"],
+            "control failed: expected a truncated preview and a complete Unicode readback")
     return {
-        "controls": {"explicit_conflict": summarize(real), "ambiguous_path": summarize(ambiguous)},
+        "controls": {"explicit_conflict": summarize(real), "ambiguous_path": summarize(ambiguous),
+                     "ambiguous_and_full": summarize(mixed), "different_claims": summarize(distinct),
+                     "one_seat_conflict": summarize(contradictory), "unicode_budgets": reads},
         "targets": {
             "no_verdict_from_incidental_words": {"met": neutral, "observed": summarize(incidental)},
             "canonical_path_from_same_cluster": {"met": canonical, "observed": summarize(paired)},

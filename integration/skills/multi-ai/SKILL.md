@@ -11,6 +11,13 @@ Start with the authorized route and `scripts/run.sh doctor --brief --only ROUTE`
 
 For authorized delegation, read [references/delegation.md](references/delegation.md). Before dispatching a batch, read [references/route-traits.md](references/route-traits.md) for measured speed, quota and size limits per route. Let the worker read large materials before you do: define a small goal and explicit files/directories, then read its short handoff and verify the evidence that affects your decision. For snapshot investigation, extraction and challenge, use at most two parallel independent tasks. For native batch, set each quota pool's concurrency explicitly. Keep simple searches, edits and tests on the host; do not start a roundtable for every step. This workflow uses synchronous CLI calls, not a native host sub-agent panel.
 
+## 先区分走查、实施和核验
+
+- 走查用 `review --task-type walkthrough --card CARD --author-run RUN --only REVIEWERS --format brief --outdir OUT --canary-file PRIVATE.json`，另附本次授权的事实与任务书。答案、裁决和前一席报告放在厂商可读目录之外。没有作者运行时明确排除主备家族或记录作者未知。单路 `run` 也要传任务标签和卡号，并在调用前另核主备家族。
+- 查看同代 `handoff.json`，按 ID 用 `handoff show HANDOFF --finding ID --max-bytes 4096`。截断、缺席或证据不够时扩大到 16384 或读同代原文。用测试或源码核实，位置相近、模型一致均不足以认定。账本 unreadable、unknown_author 或跳过检查时，另核实施方身份。复制同代 `verdicts.tsv`，同一问题填写相同 issue_id。先用 `feedback findings HANDOFF --from reviewed.tsv` 预览，经核对才加 `--apply`。逐项分类 defect/test/docs/design/false_positive/duplicate/pending 单独汇总，报告评分仍用原反馈入口。
+- 受控实施先用 `recommend --execution implement --task-type implement --only AUTHORIZED_ROUTES --cwd WORKTREE --jobs 1 --json`，检查 assigned_jobs、excluded、implementation 的限制。普通 batch 标签只表示任务分类。需要修改时给 `delegate implement` 加 `--expect-changes`，再独立验证。按证据分别填 `feedback --technical passed|failed` 和 `--adoption adopted|partial|deferred|discarded`。用 `outcome reconcile --run RUN --report ATTEMPT --into REF` 只读对账。没有完整报告的超时后续采用只能单独用 `outcome salvage` 记录。
+- 清理前用 `feedback audit --json` 只读预演。只有明确允许保留原文时才为新调用设 `MULTI_AI_FEEDBACK_RETENTION=retain`。记录核验、返工分钟和有证据的独有贡献，缺项留空。
+
 ## 怎么选模型、怎么给分
 
 先按用户授权的材料、通路、支付方式和权限筛选，再运行 `scripts/run.sh routes --task-type X --json`。读取每条的 `model`、`family`、`pool`、`capabilities` 和 `guidance`。任务类型建议用 triage、extract、investigate、walkthrough、review、challenge 或 implement。自定义类型可用完整的 `routes --json`。用 `run/review/batch/delegate --task-type X` 或 batch 的每项 `task_type` 记录实际任务。
@@ -19,7 +26,7 @@ For authorized delegation, read [references/delegation.md](references/delegation
 
 Antigravity 常规任务选 `agy-cli`（Hydrogen Medium）。单步快筛用 Hydrogen Low，跨文件调试或复核可显式选 Hydrogen High 或 Neon，复杂架构取舍可选 Carbon。Claude Sonnet 5.5、Opus 5.5 和 Orchestrator 的通路 ID 以 `routes` 为准。用 `doctor --models --only ROUTE` 对照当前账号模型，用 `usage --json` 查 Gemini 和合作伙伴模型的账户额度。单次 Antigravity token 数在 `run --json` 的 `response.usage`。
 
-宿主事先确认的事实才可用作金丝雀：run 的 `--canary-file` 读 JSON 数组，batch 每项写 `canaries: [{"match":"src/a.rs:42","expect":"真问题"}]`（诱饵加 `"decoy":true`，只计附和率，不计召回）；其他 match 为正则，有歧义可加 `regex:` 前缀。答案不传给模型。要求报告按 `位置 | 判定 | 证据` 输出；核对路径后缀、行号±3，同表格行/发现段落内判定（明确判定标题可承接后续证据列表），否定/待定不算命中。自动 source=canary 只测召回，测不了精度。不要把模型自己的结论做真值；召回低时先复查提示判据是否漏了缺陷类别。状态的 canary_results 可供抽查。
+宿主事先确认的事实才可用作金丝雀：run 和 review 的 `--canary-file` 读 JSON 数组，batch 每项写 `canaries: [{"match":"src/a.rs:42","expect":"真问题"}]`（诱饵加 `"decoy":true`，只计附和率，不计召回）；其他 match 为正则，有歧义可加 `regex:` 前缀。答案不传给模型。要求报告按 `位置 | 判定 | 命题 | 证据` 输出，每行一条主张；核对路径后缀、行号±3，同表格行/发现段落内判定（明确判定标题可承接后续证据列表），否定/待定不算命中。自动 source=canary 只测召回，测不了精度。不要把模型自己的结论做真值；召回低时先复查提示判据是否漏了缺陷类别。状态的 canary_results 可供抽查。
 
 每次模型交付后尽量独立核验、录分，未知数量和时间留空。用 `feedback --run RUN --report ATTEMPT --accepted N --false-positive N --screen-min MIN --evidence '实际核验证据'`；批量用 `feedback --batch OUTDIR --from verdicts.tsv`，TSV 列 `id accepted false_positive uncertain evidence`（Tab分隔，可再加 screen_min/rework_min）。batch 结束在 stderr 打印含 run_id/attempt_id/canary 的表，stdout JSON 保持兼容。更正按字段取最后已知值，缓存不重复计样本；默认 source=agent，human 仍需要用户明确决定。
 

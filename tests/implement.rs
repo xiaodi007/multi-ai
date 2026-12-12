@@ -241,6 +241,17 @@ fn public_dirty_worktree_refuses_before_start_and_records_head() {
     );
     assert_eq!(status["preexisting_files"][0], "tracked.txt");
     assert!(!f.path("argv").exists());
+    assert_eq!(status["model_calls"], 0);
+    for _ in 0..2 {
+        let stats = multi_ai::stats::collect(&f.path("state")).unwrap();
+        assert_eq!(stats["routes"][0]["calls"], 0);
+        assert_eq!(stats["routes"][0]["skipped"], 1);
+        assert_eq!(score(&f)["cells"], json!([]));
+        let path = Path::new(status["artifacts"].as_str().unwrap());
+        if path.exists() {
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -753,6 +764,7 @@ printf 'implementation finished' > "$out"
     assert_eq!(status["complete"], true);
     assert_eq!(status["summary_kind"], "final");
     assert_eq!(status["attribution"], "available");
+    assert_eq!(status["attributed_files"], json!(["tracked.txt"]));
     assert_eq!(status["boundary_warnings"]["git_ignored"]["count"], 27);
     assert_eq!(
         status["boundary_warnings"]["git_ignored"]["samples"]
@@ -1201,4 +1213,170 @@ fn verification_detects_a_second_edit_to_an_already_dirty_tracked_file() {
         status["verification"]["changed_files"],
         json!(["tracked.txt"])
     );
+}
+
+#[test]
+fn expect_changes_warns_only_for_explicit_zero_delta() {
+    let f = Fixture::new();
+    f.fake("printf 'already complete' > \"$out\"\n");
+    let first = f.run(&[]);
+    assert!(first.status.success());
+    assert_ne!(f.status()["zero_delta_warning"], true);
+    let second = f.run(&["--expect-changes"]);
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(f.status()["zero_delta_warning"], true);
+    assert!(String::from_utf8_lossy(&second.stderr).contains("zero_delta"));
+    assert_eq!(f.status()["execution_status"], "ok");
+}
+
+#[test]
+fn timeout_salvage_binds_status_and_never_creates_a_report_or_success() {
+    let f = Fixture::new();
+    f.preserve_summary();
+    f.fake("printf changed > tracked.txt\nsleep 30\n");
+    // Include pre-execution Git and boundary snapshots on busy test hosts.
+    let output = f.run(&["--timeout", "6"]);
+    assert!(!output.status.success());
+    let status = f.status();
+    assert_eq!(status["execution_status"], "timeout", "{status}");
+    assert_eq!(status["changed_files"], json!(["tracked.txt"]));
+    assert_eq!(
+        fs::read_to_string(f.path("summary.md")).unwrap(),
+        "previous complete summary"
+    );
+    let run = status["run_id"].as_str().unwrap();
+    let attempt = status["attempt_id"].as_str().unwrap();
+    let directory = f.path("state/runs").join(run);
+    let manifest = directory.join("manifest.json");
+    let original = fs::read(&manifest).unwrap();
+    let action = |args: &[&str]| {
+        f.cmd()
+            .args([
+                "outcome",
+                "salvage",
+                "--run",
+                run,
+                "--report",
+                attempt,
+                "--adoption",
+                "partial",
+                "--delta",
+                "tracked.txt",
+                "--json",
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(!action(&[]).status.success());
+    assert!(
+        !action(&["--evidence", "tests", "--source", "human"])
+            .status
+            .success()
+    );
+    let saved = action(&["--evidence", "fixture diff and tests passed"]);
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    assert!(directory.join("salvage.jsonl").is_file());
+    assert!(!directory.join("feedback.jsonl").exists());
+    assert_eq!(fs::read(&manifest).unwrap(), original);
+    let check = || {
+        let out = f
+            .cmd()
+            .args([
+                "outcome",
+                "reconcile",
+                "--run",
+                run,
+                "--report",
+                attempt,
+                "--into",
+                "HEAD",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()[0].clone()
+    };
+    let row = check();
+    assert_eq!(row["salvage"]["adoption"], "partial");
+    assert_eq!(row["salvage"]["source"], "agent");
+    assert_eq!(row["outcome"], "unknown");
+    assert_eq!(row["execution_status"], "timeout");
+    let score = score(&f);
+    assert_eq!(score["cells"][0]["failures"]["timeout"], 1);
+    assert_eq!(score["cells"][0]["outcome_samples"], 0);
+    let mut m: Value = serde_json::from_slice(&original).unwrap();
+    m["current_status"]["changed_files"] = json!([]);
+    fs::write(&manifest, serde_json::to_vec(&m).unwrap()).unwrap();
+    assert!(check()["salvage"].is_null());
+    assert!(!action(&["--evidence", "tests"]).status.success());
+}
+
+#[test]
+fn controlled_identity_tracks_the_actual_client_independently_of_the_read_only_wrapper() {
+    let f = Fixture::new();
+    let mut routes: Value = serde_json::from_str(include_str!("../config/routes.json")).unwrap();
+    let route = routes
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|r| r["id"] == "codex-cli")
+        .unwrap();
+    route["argv"] = serde_json::json!([
+        "missing-read-only-wrapper",
+        "--model",
+        "fixture-codex",
+        "{prompt}"
+    ]);
+    f.seed("config/routes.json", &routes.to_string());
+    let recommend = || {
+        let output = f
+            .cmd()
+            .env("PATH", format!("{}:/usr/bin:/bin", f.path("bin").display()))
+            .args([
+                "recommend",
+                "--task-type",
+                "implement",
+                "--execution",
+                "implement",
+                "--only",
+                "codex-cli",
+                "--cwd",
+            ])
+            .arg(&f.cwd)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        result["routes"][0]["sample_count"].clone()
+    };
+    let out = f.run(&[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(f.status()["model"], "fixture-codex");
+    assert_eq!(f.status()["model_identity_known"], true);
+    assert_eq!(recommend(), 1);
+    f.fake("exit 42\n");
+    assert_eq!(recommend(), 0);
 }

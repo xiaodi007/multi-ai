@@ -22,6 +22,7 @@ use std::{
 pub struct FamilyExclusion {
     pub families: BTreeSet<String>,
     pub reasons: Vec<String>,
+    pub ledger_author_exclusion: &'static str,
 }
 
 impl FamilyExclusion {
@@ -36,8 +37,10 @@ impl FamilyExclusion {
 fn route_family(routes: &[Route], id: &str) -> Option<String> {
     routes
         .iter()
-        .find(|r| r.id == id || r.legacy_id == id)
+        .find(|r| r.id == id)
+        .or_else(|| routes.iter().find(|r| r.legacy_id == id))
         .map(|r| r.family.clone())
+        .filter(|f| !f.is_empty() && f != "unknown")
 }
 
 fn collect_families(value: &Value, routes: &[Route], out: &mut BTreeSet<String>) {
@@ -103,6 +106,12 @@ pub fn run_families(state: &Path, run_id: &str, routes: &[Route]) -> Result<BTre
     };
     // Only this run: its manifest (reports, status, fallbacks) and attempt metadata.
     let manifest: Value = serde_json::from_slice(&fs::read(dir.join("manifest.json"))?)?;
+    if manifest["run_id"]
+        .as_str()
+        .is_none_or(|id| Some(id) != dir.file_name().and_then(|name| name.to_str()))
+    {
+        bail!("--author-run {run_id} 与运行清单身份不符");
+    }
     let mut families = BTreeSet::new();
     collect_families(&manifest, routes, &mut families);
     if let Some(progress) = manifest["outputs"]["progress"].as_str() {
@@ -157,23 +166,48 @@ pub fn ledger_implement_families(
     worktree: &Path,
     routes: &[Route],
 ) -> BTreeSet<String> {
-    let text = fs::read_to_string(ledger).unwrap_or_default();
+    scan_ledger(ledger, worktree, routes).0
+}
+
+fn scan_ledger(
+    ledger: &Path,
+    worktree: &Path,
+    routes: &[Route],
+) -> (BTreeSet<String>, &'static str) {
+    let bytes = match fs::read(ledger) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("⚠ 无法读取实施账本，无法确认评审独立性：{error}");
+            return (BTreeSet::new(), "unreadable");
+        }
+    };
     let branch = branch_of(worktree);
     let mut trees = HashMap::<String, PathBuf>::new();
     let mut families = BTreeSet::new();
-    for event in text
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    let mut status = "checked";
+    for line in bytes
+        .split(|&b| b == b'\n')
+        .filter(|line| !line.trim_ascii().is_empty())
     {
-        if event["event"] != "start" || event["task_type"] != "implement" {
+        let Ok(event) = serde_json::from_slice::<Value>(line) else {
+            // Keep excluding the authors we can identify on the other lines.
+            status = "unreadable";
+            continue;
+        };
+        if !event["event"].is_string() {
+            status = "unreadable";
+            continue;
+        }
+        // A custom task label does not change who ran delegate implement.
+        if event["event"] != "start" {
             continue;
         }
         let mut words = event["what"].as_str().unwrap_or("").split_whitespace();
         if words.next() != Some("delegate") || words.next() != Some("implement") {
             continue;
         }
-        let Some(route) = words.next() else { continue };
-        let Some(cwd) = event["cwd"].as_str() else {
+        let (Some(route), Some(cwd)) = (words.next(), event["cwd"].as_str()) else {
+            status = "unreadable";
             continue;
         };
         let tree = trees
@@ -192,9 +226,14 @@ pub fn ledger_implement_families(
         }
         if let Some(family) = route_family(routes, route) {
             families.insert(family);
+        } else if status == "checked" {
+            status = "unknown_author";
         }
     }
-    families
+    if status != "checked" {
+        eprintln!("⚠ 实施账本存在无法核对的记录，无法确认评审独立性（{status}）");
+    }
+    (families, status)
 }
 
 /// Build the exclusion for review/verify from flags, an author run and the ledger default.
@@ -222,27 +261,34 @@ pub fn resolve(config: &Config, args: &Args) -> Result<FamilyExclusion> {
         ));
         result.families.extend(families);
     }
-    if let Some(cwd) = args.get("cwd")
-        && let Some(ledger) = crate::ledger::ledger_file()
-    {
-        let worktree = worktree_of(Path::new(cwd));
-        let families = ledger_implement_families(&ledger, &worktree, &config.routes);
-        if !families.is_empty() {
-            let names = families.iter().cloned().collect::<Vec<_>>().join(",");
+    result.ledger_author_exclusion = match (args.get("cwd"), crate::ledger::ledger_file()) {
+        (None, _) => "skipped_no_cwd",
+        (_, None) => "skipped_ledger_disabled",
+        (Some(cwd), Some(ledger)) => {
+            let worktree = worktree_of(Path::new(cwd));
+            let (families, status) = scan_ledger(&ledger, &worktree, &config.routes);
+            if !families.is_empty() {
+                let names = families.iter().cloned().collect::<Vec<_>>().join(",");
+                if args.has("allow-same-family") {
+                    eprintln!(
+                        "⚠ 账本显示 {} 由 {names} 家族实施；--allow-same-family 已放开同家族评审",
+                        worktree.display()
+                    );
+                } else {
+                    result.reasons.push(format!(
+                        "账本显示 {} 由 {names} 家族实施（--allow-same-family 可放开）",
+                        worktree.display()
+                    ));
+                    result.families.extend(families);
+                }
+            }
             if args.has("allow-same-family") {
-                eprintln!(
-                    "⚠ 账本显示 {} 由 {names} 家族实施；--allow-same-family 已放开同家族评审",
-                    worktree.display()
-                );
+                "skipped_allow_same_family"
             } else {
-                result.reasons.push(format!(
-                    "账本显示 {} 由 {names} 家族实施（--allow-same-family 可放开）",
-                    worktree.display()
-                ));
-                result.families.extend(families);
+                status
             }
         }
-    }
+    };
     if !result.families.is_empty() {
         eprintln!(
             "排除模型家族 {}：{}",

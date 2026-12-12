@@ -104,6 +104,13 @@ cat reviews/runs/RUN_UUID/disagreements.md
 multi-ai verify --findings review.md --cwd ~/src/project --out verify.md
 ```
 
+### 0.2.6 的核验流程
+
+- 清理前运行 [`feedback audit --json`](docs/FEEDBACK-EVIDENCE.md) 预演证据覆盖率，不回写旧记录。
+- 受控实施先用 `recommend --task-type implement --execution implement --only ROUTES --jobs 1 --json`。检查分配数、排除原因与权限。普通批次标签不授予写权限。
+- 走查用 `review --task-type walkthrough --card CARD --author-run RUN --canary-file PRIVATE.json --format brief`，附已授权任务和输出目录。把答案放在厂商可读目录之外。复制同代 `verdicts.tsv`，逐项核验后用 `feedback findings HANDOFF --from reviewed.tsv` 预览，确认后加 `--apply`。
+- 分开记录[技术验收和业务采用](docs/IMPLEMENTATION-OUTCOMES.md)。用 `outcome reconcile --run RUN --report ATTEMPT --into REF` 核对目标分支。用[同题对照](docs/PAIRED-EVALUATION.md) 衡量新增发现和宿主成本。
+
 ### 委派
 
 ```sh

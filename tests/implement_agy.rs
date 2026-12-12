@@ -570,3 +570,104 @@ fn installed_agy() {
     assert_eq!(status["boundary_violation_count"], 0);
     assert_eq!(f.read("work/inside.txt").trim(), "marker");
 }
+
+#[test]
+fn controlled_recommendation_matches_implementation_gate_for_mixed_routes() {
+    let f = Fixture::new();
+    for (version, expected) in [("agy 1.5.28", 3), ("agy 1.5.24", 0)] {
+        f.write("version", version);
+        let output = f
+            .isolated_command()
+            .args([
+                "recommend",
+                "--task-type",
+                "implement",
+                "--execution",
+                "implement",
+                "--only",
+                ROUTE,
+                "kimi-k3-cli",
+                "--jobs",
+                "3",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_ok(&output);
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["assigned_jobs"], expected);
+        assert!(result["primary"].is_null());
+        assert!(
+            result["excluded"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x["route"] == "kimi-k3-cli" && x["jobs"] == 0)
+        );
+        if expected > 0 {
+            assert_eq!(result["routes"][0]["route"], ROUTE);
+            assert_eq!(result["routes"][0]["jobs"], 3);
+            assert_eq!(
+                result["routes"][0]["implementation"]["version_validated"],
+                true
+            );
+        }
+        assert!(!f.root.join("argv").exists());
+    }
+}
+
+#[test]
+fn controlled_doctor_ignores_missing_guidance_and_honors_cooldown() {
+    let f = Fixture::new();
+    let mut routes: Value = serde_json::from_str(include_str!("../config/routes.json")).unwrap();
+    let route = routes
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|v| v["id"] == ROUTE)
+        .unwrap();
+    route.as_object_mut().unwrap().remove("guidance");
+    f.write("config/routes.json", &json!([route]).to_string());
+    let inspect = || {
+        let o = f
+            .isolated_command()
+            .args([
+                "doctor",
+                "--brief",
+                "--task-type",
+                "implement",
+                "--only",
+                ROUTE,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_ok(&o);
+        serde_json::from_slice::<Value>(&o.stdout).unwrap()
+    };
+    assert_eq!(inspect()["routes"][0]["id"], ROUTE);
+    fs::create_dir_all(f.root.join("state/review")).unwrap();
+    f.write(
+        "state/review/state.json",
+        &json!({"pools":{(route["pool"].as_str().unwrap()):{"until":4102444800.0}}}).to_string(),
+    );
+    assert_eq!(inspect()["routes"], json!([]));
+    let o = f
+        .isolated_command()
+        .args([
+            "recommend",
+            "--task-type",
+            "implement",
+            "--execution",
+            "implement",
+            "--only",
+            ROUTE,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_ok(&o);
+    let rec: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(rec["assigned_jobs"], 0);
+    assert_eq!(rec["excluded"][0]["reason"], "pool in cooldown");
+}

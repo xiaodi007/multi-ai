@@ -213,6 +213,7 @@ pub fn run_alive(dir: &Path, manifest: &Value) -> bool {
 impl OutputContext {
     pub fn new(args: &Args, command: &str, dispatch: bool) -> Result<Self> {
         let canaries = crate::canary::load(args)?;
+        let retention = crate::evidence::retention()?;
         let output = args
             .get("out")
             .map(PathBuf::from)
@@ -298,6 +299,24 @@ impl OutputContext {
         if let Some(p) = &status_path {
             targets.push((p.clone(), true));
         }
+        if let Some(path) = args.get("canary-file") {
+            // The initial running status is published before read_prompt checks
+            // for copies of the answer sheet. Never replace that sheet first.
+            use std::os::unix::fs::MetadataExt;
+            let hidden = fs::canonicalize(path)?;
+            let original = fs::metadata(&hidden)?;
+            for (target, _) in &targets {
+                if hidden.starts_with(target)
+                    || target.starts_with(&hidden)
+                    || fs::metadata(target).is_ok_and(|file| {
+                        (file.dev(), file.ino()) == (original.dev(), original.ino())
+                    })
+                {
+                    bail!("--canary-file must be separate from managed outputs");
+                }
+            }
+            targets.push((hidden, false));
+        }
         let lock = Arc::new(OutputLock::acquire(&targets)?);
         let dir = state_dir().join("runs").join(&run_id);
         private_dir(&dir)?;
@@ -326,10 +345,10 @@ impl OutputContext {
             excludes.push(p.clone());
         }
         let manifest = json!({"schemaVersion":1,"engine":"multi-ai-rust","engineVersion":env!("CARGO_PKG_VERSION"),
-            "run_id":run_id,"command":command,"task_type":args.get("task-type"),"status":"running","started_at":Utc::now().to_rfc3339(),"pid":std::process::id(),
-            "reports":[],"outputs":{"out":output,"outdir":outdir,"progress":progress_dir},"excludes":excludes});
+            "run_id":run_id,"command":command,"task_type":args.task_type(command),"card":args.card(),"author_run":args.get("author-run"),"status":"running","started_at":Utc::now().to_rfc3339(),"pid":std::process::id(),
+            "reports":[],"feedback_retention":retention,"outputs":{"out":output,"outdir":outdir,"progress":progress_dir},"excludes":excludes});
         let ctx = Self {
-            task_type: args.get("task-type").map(str::to_owned),
+            task_type: args.task_type(command).map(str::to_owned),
             canaries,
             run_id,
             dir,
@@ -480,11 +499,21 @@ impl OutputContext {
         self.annotate(&mut result, content);
         attempt.update(json!({"task_type":self.task_type,"canary_hits":result["canary_hits"],"canary_total":result["canary_total"],
             "decoy_total":result["decoy_total"],"decoy_agreed":result["decoy_agreed"],"decoy_resisted":result["decoy_resisted"]}))?;
-        let row = json!({"attempt_id":attempt.id,"run_id":self.run_id,"path":attempt.dir.join("report.md"),
+        let mut row = json!({"attempt_id":attempt.id,"run_id":self.run_id,"path":attempt.dir.join("report.md"),
             "report_sha256":sha256(content.as_bytes()),"result":result,"cached":cached,
             "model_calls":if cached {0}else{1}});
         {
             let mut manifest = self.manifest.lock().unwrap();
+            if manifest["feedback_retention"] == "statistics" {
+                crate::evidence::strip_content(&mut row["result"]);
+            } else if manifest["feedback_retention"] == "retain"
+                && result["output"] != content
+                && result["content"] != content
+            {
+                // Most providers already store the exact report. Only a rendered summary
+                // without a byte-identical copy needs a separate retained body.
+                row["evidence_content"] = json!(content);
+            }
             let reports = manifest["reports"].as_array_mut().unwrap();
             if let Some(old) = reports.iter_mut().find(|r| r["attempt_id"] == attempt.id) {
                 *old = row;
@@ -554,6 +583,23 @@ impl OutputContext {
         self.archive(std::slice::from_ref(&path))?;
         atomic_text(&path, content)
     }
+    /// Retain a failed text call without copying partial output or guessing an ID for a group.
+    pub(crate) fn single_failed_attempt(&self) -> Option<Value> {
+        let attempts = self.attempts.lock().unwrap();
+        let [attempt] = attempts.as_slice() else {
+            return None;
+        };
+        let m = attempt.metadata.lock().unwrap();
+        (m["complete"] == false && m["provider"].is_string()).then(|| {
+            json!({
+                "attempt_id":attempt.id, "run_id":self.run_id,
+                "model_calls":m["model_calls"],
+                "status":m["status"], "complete":false, "started_at":m["started_at"],
+                "model":m["model"], "provider":m["provider"], "timings":m["timings"],
+                "inputBytes":m["inputBytes"]
+            })
+        })
+    }
     pub fn save_status(&self, mut value: Value) -> Result<()> {
         if value["task_type"].is_null() {
             value["task_type"] = json!(self.task_type);
@@ -564,6 +610,9 @@ impl OutputContext {
             atomic_json(path, &value)?;
         }
         let mut manifest = self.manifest.lock().unwrap();
+        if manifest["feedback_retention"] == "statistics" {
+            crate::evidence::strip_content(&mut value);
+        }
         manifest["current_status"] = value;
         drop(manifest);
         self.save_manifest()
@@ -639,6 +688,10 @@ pub struct Attempt {
     metadata: Arc<Mutex<Value>>,
 }
 impl Attempt {
+    pub(crate) fn model_calls(&self) -> Option<u64> {
+        self.metadata.lock().unwrap()["model_calls"].as_u64()
+    }
+
     pub fn append(&self, name: &str, bytes: &[u8]) -> Result<()> {
         if !safe_id(name) {
             bail!("invalid artifact name");
@@ -721,6 +774,17 @@ pub fn workspace_identity(
     source_id: Option<&str>,
     excludes: &[PathBuf],
 ) -> Result<Option<Value>> {
+    workspace_identity_with_files(cwd, source_id, excludes, &mut Vec::new())
+}
+
+/// Handoff grounding also needs the exact names and hashes that formed this identity.
+pub(crate) fn workspace_identity_with_files(
+    cwd: &Path,
+    source_id: Option<&str>,
+    excludes: &[PathBuf],
+    entries: &mut Vec<(String, String)>,
+) -> Result<Option<Value>> {
+    entries.clear();
     let cwd = normalize_path(cwd)?;
     let list = Command::new("git")
         .args(["ls-files", "-co", "--exclude-standard", "-z"])
@@ -732,7 +796,6 @@ pub fn workspace_identity(
     if !list.status.success() {
         return Ok(source_id.map(|id| json!({"source_id":id,"cwd":cwd})));
     }
-    let mut entries = Vec::new();
     for bytes in list.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()) {
         let name = String::from_utf8(bytes.to_vec()).context("non-UTF8 source path")?;
         let path = cwd.join(&name);
@@ -788,9 +851,34 @@ pub fn cache_get(path: &Path, identity: &Value) -> Result<Option<Value>> {
     let Some(content) = value["content"].as_str() else {
         return Ok(None);
     };
+    let result = &value["result"];
     if content.trim().is_empty()
         || value["contentSha256"] != sha256(content.as_bytes())
-        || value["result"]["complete"] != true
+        || result["complete"] != true
+        || !crate::evidence::complete(result)
+        || value.get("resultsSha256").is_some() != result.get("results").is_some()
+        || ["attempt_id", "run_id"]
+            .iter()
+            .any(|key| !value[*key].as_str().is_some_and(safe_id) || value[*key] != result[*key])
+    {
+        return Ok(None);
+    }
+    // Roundtable resume re-publishes the individual seats, not just the
+    // aggregate markdown. Bind those bodies and their original identities too.
+    if let Some(results) = result.get("results")
+        && (value["resultsSha256"] != sha256(&serde_json::to_vec(results)?)
+            || !results.as_array().is_some_and(|seats| {
+                !seats.is_empty()
+                    && seats.iter().all(|seat| {
+                        seat["complete"] == true
+                            && crate::evidence::complete(seat)
+                            && seat["content"]
+                                .as_str()
+                                .is_some_and(|s| !s.trim().is_empty())
+                            && seat["run_id"] == value["run_id"]
+                            && seat["attempt_id"].as_str().is_some_and(safe_id)
+                    })
+            }))
     {
         return Ok(None);
     }
@@ -805,12 +893,13 @@ pub fn cache_put(path: &Path, identity: &Value, result: &Value, content: &str) -
     if result["complete"] != true || content.trim().is_empty() {
         return Ok(());
     }
-    atomic_json(
-        path,
-        &json!({"engine":"multi-ai-rust","engineVersion":env!("CARGO_PKG_VERSION"),
+    let mut cache = json!({"engine":"multi-ai-rust","engineVersion":env!("CARGO_PKG_VERSION"),
         "identity":identity,"result":result,"content":content,"contentSha256":sha256(content.as_bytes()),
-        "run_id":result["run_id"],"attempt_id":result["attempt_id"]}),
-    )
+        "run_id":result["run_id"],"attempt_id":result["attempt_id"]});
+    if let Some(results) = result.get("results") {
+        cache["resultsSha256"] = json!(sha256(&serde_json::to_vec(results)?));
+    }
+    atomic_json(path, &cache)
 }
 
 pub async fn passthrough(command: &str, tokens: &[String]) -> Result<i32> {
@@ -853,6 +942,16 @@ pub async fn passthrough(command: &str, tokens: &[String]) -> Result<i32> {
     Ok(130)
 }
 
+pub(crate) fn feedback_source(args: &Args) -> Result<&str> {
+    let source = args.get("source").unwrap_or("agent");
+    if !["agent", "human"].contains(&source) {
+        bail!("--source must be agent or human");
+    }
+    if source == "human" && !args.flags.contains("human-confirmed") {
+        bail!("human source requires --human-confirmed and explicit user evidence");
+    }
+    Ok(source)
+}
 fn prepare_feedback(args: &Args) -> Result<(PathBuf, Value)> {
     let run = args.get("run").context("feedback requires --run UUID")?;
     if Uuid::parse_str(run).is_err() {
@@ -872,18 +971,11 @@ fn prepare_feedback(args: &Args) -> Result<(PathBuf, Value)> {
         .iter()
         .find(|r| r["attempt_id"] == report)
         .context("report not found in run")?;
-    let path = PathBuf::from(row["path"].as_str().context("report path missing")?);
-    let content = fs::read(&path)?;
-    if row["report_sha256"] != sha256(&content) {
-        bail!("report hash mismatch: feedback refused");
+    let evidence = crate::evidence::inspect(manifest_path.parent().unwrap(), &manifest, row);
+    if !evidence.usable() {
+        bail!("report hash mismatch or unavailable evidence ({evidence:?}): feedback refused");
     }
-    let source = args.get("source").unwrap_or("agent");
-    if !["agent", "human"].contains(&source) {
-        bail!("--source must be agent or human");
-    }
-    if source == "human" && !args.has("human-confirmed") {
-        bail!("human source requires --human-confirmed and explicit user evidence");
-    }
+    let source = feedback_source(args)?;
     let evidence = args
         .get("evidence")
         .filter(|s| !s.trim().is_empty())
@@ -900,6 +992,21 @@ fn prepare_feedback(args: &Args) -> Result<(PathBuf, Value)> {
         };
     }
     let mut implementation = json!({});
+    for (field, allowed) in [
+        ("technical", &["passed", "failed"][..]),
+        (
+            "adoption",
+            &["adopted", "partial", "deferred", "discarded"][..],
+        ),
+    ] {
+        if let Some(value) = args.get(field) {
+            if !allowed.contains(&value) {
+                bail!("invalid --{field}");
+            }
+            implementation[field] = json!(value);
+            has_count = true;
+        }
+    }
     if let Some(outcome) = args.get("outcome") {
         if !["merged", "merged-after-rework", "discarded"].contains(&outcome) {
             bail!("invalid --outcome");
@@ -947,10 +1054,11 @@ fn append_feedback(directory: &Path, event: &Value) -> Result<()> {
     let _lock = OutputLock::acquire(&[(file.clone(), true)])?;
     append_feedback_locked(&file, event)
 }
-fn append_feedback_locked(file: &Path, event: &Value) -> Result<()> {
+pub(crate) fn append_feedback_locked(file: &Path, event: &Value) -> Result<()> {
     let mut out = OpenOptions::new()
         .append(true)
         .create(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .mode(0o600)
         .open(file)?;
     out.write_all(format!("{}\n", serde_json::to_string(event)?).as_bytes())?;
@@ -970,6 +1078,12 @@ pub(crate) fn apply_outcome(args: &Args) -> Result<bool> {
     Ok(true)
 }
 pub fn feedback_command(args: &Args) -> Result<i32> {
+    if args.positional == ["audit"] {
+        return crate::scorecard::audit(args);
+    }
+    if !args.positional.is_empty() || args.has("state-dir") {
+        bail!("use feedback audit [--state-dir DIR] [--json] for a read-only audit");
+    }
     if args.has("batch") || args.has("from") {
         return batch_feedback(args);
     }
@@ -988,6 +1102,8 @@ fn batch_feedback(args: &Args) -> Result<i32> {
         "uncertain",
         "evidence",
         "outcome",
+        "technical",
+        "adoption",
         "rework-items",
         "rework-rounds",
         "defect-tags",
@@ -1016,6 +1132,8 @@ fn batch_feedback(args: &Args) -> Result<i32> {
                 "screen_min",
                 "rework_min",
                 "outcome",
+                "technical",
+                "adoption",
                 "rework_items",
                 "rework_rounds",
                 "defect_tags",
@@ -1029,7 +1147,7 @@ fn batch_feedback(args: &Args) -> Result<i32> {
             != header.len()
     {
         bail!(
-            "TSV header must be id accepted false_positive uncertain evidence (tab-separated); optional screen_min/rework_min/outcome/rework_items/rework_rounds/defect_tags"
+            "TSV header must be id accepted false_positive uncertain evidence (tab-separated); optional screen_min/rework_min/outcome/technical/adoption/rework_items/rework_rounds/defect_tags"
         );
     }
     let mut prepared = Vec::new();
@@ -1156,8 +1274,28 @@ mod tests {
                 .is_none()
         );
         let mut value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        for (key, field) in [
+            ("partial", json!(true)),
+            ("status", json!("timeout")),
+            ("attempt_id", json!("another-attempt")),
+            ("run_id", Value::Null),
+            ("results", json!([{"complete":false,"content":"truncated"}])),
+        ] {
+            let mut damaged = value.clone();
+            damaged["result"][key] = field;
+            atomic_json(&path, &damaged).unwrap();
+            assert!(cache_get(&path, &identity).unwrap().is_none(), "{key}");
+        }
         value["content"] = json!("tampered");
         atomic_json(&path, &value).unwrap();
+        assert!(cache_get(&path, &identity).unwrap().is_none());
+        let roundtable = json!({"complete":true,"run_id":"original","attempt_id":"aggregate",
+            "results":[{"run_id":"original","attempt_id":"first","content":"answer","complete":true}]});
+        cache_put(&path, &identity, &roundtable, "aggregate body").unwrap();
+        assert!(cache_get(&path, &identity).unwrap().is_some());
+        let mut damaged: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        damaged["result"]["results"][0]["content"] = json!("changed seat");
+        atomic_json(&path, &damaged).unwrap();
         assert!(cache_get(&path, &identity).unwrap().is_none());
     }
 }

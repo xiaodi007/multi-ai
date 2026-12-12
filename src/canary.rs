@@ -67,47 +67,71 @@ fn location(text: &str) -> Option<(String, u64)> {
     ))
 }
 
+// A location, a Boolean literal or a request to check something is not a verdict.
+// Keep an explicit "unclear" distinct from a refutation, including for decoy scoring.
+static VERDICT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?ix)
+        (?:^|[\s|【\[（(*·:：—–-])
+        (?:
+          (?P<negative>误报|假问题|不是真问题|非真问题|不属实|不成立|无问题|不是问题|明确驳回|refuted|rejected|false[_\x20]positive)
+         |(?P<positive>真问题|确认缺陷|确认问题|属实|成立|confirmed|accepted|true[_\x20]positive)
+         |未确认|待定|待验证|待核实|待核对|存疑|not\s+confirmed|unconfirmed|uncertain|unclear
+        )
+        (?:$|[\s|】\]）)*,，。.:：;；—–-])
+    ").unwrap()
+});
+
+fn label(text: &str) -> Option<Option<bool>> {
+    let text = text.trim().trim_matches(['*', '[', ']', '【', '】']);
+    if text == "确认" {
+        return Some(Some(true));
+    }
+    let captures = VERDICT.captures(text)?;
+    let prefix = text[..captures.get(0)?.start()].trim_end_matches([' ', '`', '*']);
+    if !prefix.is_empty()
+        && !prefix.starts_with('#')
+        && !prefix.ends_with([':', '：', '—', '–', '-', '.'])
+        && LOCATIONS
+            .find_iter(prefix)
+            .last()
+            .is_none_or(|loc| loc.end() != prefix.len())
+    {
+        return None;
+    }
+    Some(if captures.name("positive").is_some() {
+        Some(true)
+    } else if captures.name("negative").is_some() {
+        Some(false)
+    } else {
+        None
+    })
+}
+
 pub(crate) fn positive(text: &str) -> Option<bool> {
-    let lower = text.to_lowercase();
-    // Negated labels must be checked before their positive substrings.
-    static NEGATIVE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b(refuted|unclear|false|invalid|unconfirmed|uncertain|rejected)\b").unwrap()
+    // Read a declared field or table cell before considering surrounding prose.
+    static FIELD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?im)^\s*(?:[-*]\s+)?(?:\*\*)?(?:判定|verdict)(?:\*\*)?\s*[:：]\s*(.+)$")
+            .unwrap()
     });
-    static POSITIVE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\b(confirmed|accepted|true|true_positive)\b").unwrap());
-    if NEGATIVE.is_match(&lower)
-        || [
-            "误报",
-            "假问题",
-            "不是真问题",
-            "非真问题",
-            "不属实",
-            "不成立",
-            "无问题",
-            "不是问题",
-            "未确认",
-            "待定",
-            "存疑",
-            "false_positive",
-            "false positive",
-            "not confirmed",
-            "unconfirmed",
-            "uncertain",
-            "rejected",
-        ]
-        .iter()
-        .any(|word| lower.contains(word))
-    {
-        return Some(false);
+    if let Some(field) = FIELD.captures(text) {
+        return label(&field[1]).flatten();
     }
-    if POSITIVE.is_match(&lower)
-        || ["真问题", "属实", "成立", "确认"]
-            .iter()
-            .any(|word| lower.contains(word))
-    {
-        return Some(true);
+    if text.trim_start().starts_with('|') {
+        let mut cells = text.trim().trim_matches('|').split('|');
+        if let Some(first) = cells.next() {
+            if LOCATIONS.is_match(first) {
+                return cells.next().and_then(label).flatten();
+            }
+            return label(first).or_else(|| cells.find_map(label)).flatten();
+        }
     }
-    None
+    text.lines().find_map(label).flatten()
+}
+
+/// Keep old unlocated review notes available for inspection without treating
+/// narrative confirmation, unresolved opinions or literal values as votes.
+pub(crate) fn verdict_note(text: &str) -> bool {
+    VERDICT.is_match(text) || text.contains("确认")
 }
 
 pub(crate) static LOCATIONS: LazyLock<Regex> =
@@ -160,7 +184,7 @@ pub(crate) fn review_heading_verdict(scope: &str, label: &str) -> Option<bool> {
         Regex::new(r"(?ix)^\s*(?:[-*]\s+)?(?:\*\*)?
             (?:(?:判定|verdict)(?:\*\*)?\s*[:：]\s*(?:\*\*)?)?
             (?:\[)?
-            (?P<verdict>\b(?:CONFIRMED|REFUTED|UNCLEAR|ACCEPTED)\b|确认缺陷|误报|不成立|未确认|待验证|待核对|可能|设计取舍|已修复|已解决)
+            (?P<verdict>\b(?:CONFIRMED|REFUTED|UNCLEAR|ACCEPTED)\b|确认缺陷|误报|不成立|未确认|待验证|待核对|可能|设计取舍|已修复|已解决|待核实|存疑|待定|不属实|不是真问题|不确定|UNCERTAIN|UNCONFIRMED|REJECTED)
         ").unwrap()
     });
     let mut lines = scope.lines();
@@ -252,11 +276,7 @@ pub(crate) fn finding_scopes(report: &str, preserve_headings: bool) -> Vec<Findi
     let mut after_blank = false;
     let mut offset = 0;
     let lines: Vec<_> = report.split_inclusive('\n').collect();
-    let openers = if preserve_headings {
-        can_open_fence(&lines)
-    } else {
-        Vec::new()
-    };
+    let openers = can_open_fence(&lines);
     let mut fence = None;
     for (index, raw) in lines.into_iter().enumerate() {
         let start = offset;
@@ -281,7 +301,7 @@ pub(crate) fn finding_scopes(report: &str, preserve_headings: bool) -> Vec<Findi
             after_blank = false;
             continue;
         }
-        let verdict = positive(line);
+        let has_label = verdict_note(line);
         let depth = heading.captures(line).map(|c| c[1].len());
         let explicit_heading =
             preserve_headings && depth.is_some() && review_heading_label(line).is_some();
@@ -304,7 +324,7 @@ pub(crate) fn finding_scopes(report: &str, preserve_headings: bool) -> Vec<Findi
             after_blank = true;
             // A labelled Markdown heading owns its following paragraphs and evidence lists.
             if !verdict_context
-                && (positive(scope.prose()).is_none() || locations.is_match(&scope.text))
+                && (!verdict_note(scope.prose()) || locations.is_match(&scope.text))
                 && !scope.text.is_empty()
             {
                 scopes.push(std::mem::take(&mut scope));
@@ -319,16 +339,16 @@ pub(crate) fn finding_scopes(report: &str, preserve_headings: bool) -> Vec<Findi
             if protected_heading {
                 !deeper
             } else {
-                explicit_heading || !(deeper && verdict_context && verdict.is_none())
+                explicit_heading || !(deeper && verdict_context && !has_label)
             }
         });
         let new_numbered = !protected_heading
             && numbered.is_match(line)
-            && (preserve_headings || !verdict_context || verdict.is_some());
+            && (preserve_headings || !verdict_context || has_label);
         let new_location = !protected_heading
             && locations.is_match(line)
             && locations.is_match(&scope.text)
-            && (!verdict_context || verdict.is_some());
+            && (!verdict_context || has_label);
         let new_paragraph = preserve_headings
             && after_blank
             && !protected_heading
@@ -361,7 +381,7 @@ pub(crate) fn finding_scopes(report: &str, preserve_headings: bool) -> Vec<Findi
         if explicit_heading {
             protected_heading = true;
             verdict_context = true;
-        } else if (depth.is_some() || numbered.is_match(line)) && verdict.is_some() {
+        } else if (depth.is_some() || numbered.is_match(line)) && has_label {
             verdict_context = true;
         }
         scope.push_line(line, start, false);
@@ -397,14 +417,14 @@ fn evaluate_scopes(values: &[Canary], scopes: &[FindingScope], locations: &Regex
         .map(|value| {
             let mut mentioned = false;
             // A table row or individual finding is the verdict scope, never the report.
-            let hit = scopes.iter().map(|scope| scope.text.as_str()).any(|scope| {
-                let matches = scope_matches(value, scope, locations);
+            let hit = scopes.iter().any(|scope| {
+                let matches = scope_matches(value, &scope.text, locations);
                 mentioned |= matches;
                 matches
                     && if positive(&value.expect) == Some(true) {
-                        positive(scope) == Some(true)
+                        positive(scope.prose()) == Some(true)
                     } else {
-                        scope.contains(&value.expect)
+                        scope.prose().contains(&value.expect)
                     }
             });
             json!({"match":value.pattern,"expect":value.expect,"mentioned":mentioned,"hit":hit})
@@ -417,9 +437,8 @@ fn evaluate_scopes(values: &[Canary], scopes: &[FindingScope], locations: &Regex
         .map(|value| {
             let verdicts: Vec<Option<bool>> = scopes
                 .iter()
-                .map(|scope| scope.text.as_str())
-                .filter(|scope| scope_matches(value, scope, locations))
-                .map(positive)
+                .filter(|scope| scope_matches(value, &scope.text, locations))
+                .map(|scope| positive(scope.prose()))
                 .collect();
             let outcome = if verdicts.contains(&Some(true)) {
                 "agreed"
@@ -572,6 +591,27 @@ mod tests {
             .is_err()
         );
         assert!(evaluate(&[real_only()], "x")["decoy_total"].is_null());
+    }
+    #[test]
+    fn fenced_and_unresolved_text_do_not_judge_a_decoy() {
+        let decoy = Canary {
+            pattern: "a.rs:1".into(),
+            expect: String::new(),
+            decoy: true,
+        };
+        for report in [
+            "a.rs:1 enabled = false",
+            "| a.rs:1 | UNCLEAR | 可能为误报 |",
+            "a.rs:1 通读后确认仍需核查。",
+            "a.rs:1 证据\n```text\nCONFIRMED\n```",
+            "a.rs:1 We confirmed this in our own log.",
+        ] {
+            let result = evaluate(std::slice::from_ref(&decoy), report);
+            assert_eq!(
+                result["decoy_results"][0]["outcome"], "unjudged",
+                "{report}"
+            );
+        }
     }
     fn real_only() -> Canary {
         Canary {

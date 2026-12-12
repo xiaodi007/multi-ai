@@ -440,6 +440,9 @@ async fn request_impl(
                     ));
                 }
                 attempt.event("request", json!({"attempt":index+1}))?;
+                if index == 0 {
+                    attempt.update(json!({"model_calls":1}))?;
+                }
                 notice.emit("request", json!({"attempt":index+1}), &metrics, start);
                 let sent = Instant::now();
                 let header_deadline = (TokioInstant::now()
@@ -977,6 +980,7 @@ async fn run_roundtable(
             let attempt = ctx.attempt(result["seat"].as_str().unwrap_or("roundtable"))?;
             result["reused_from"] = json!({"run_id":result["run_id"],"attempt_id":result["attempt_id"],"report_sha256":crate::runtime::sha256(result["content"].as_str().unwrap_or("").as_bytes())});
             result["cached"] = json!(true);
+            result["status"] = json!("complete");
             bind_invocation(result, ctx, &attempt);
             ctx.report(&attempt, result["content"].as_str().unwrap_or(""), result)?;
         }
@@ -1009,14 +1013,31 @@ async fn run_roundtable(
             "roundtable resume identity did not match; new requests may be billed",
         );
     }
-    let jobs=planned.iter().map(|(item,spec)|async move {
-        let provider=item["provider"].as_str().unwrap_or("");let seat=item["seat"].as_str().unwrap_or("");let attempt=ctx.attempt(if seat.is_empty(){provider}else{seat})?;
-        let result=async {
-            let spec=spec.as_ref().map_err(|failure|anyhow::anyhow!("{failure}"))?;
-            let mut result=configured_request(config,spec,&attempt).await?;result["seat"]=json!(seat);result["providerName"]=config.provider(&spec.provider)?["displayName"].clone();
-            ctx.report(&attempt,result["content"].as_str().unwrap_or(""),&result)?;Ok::<_,anyhow::Error>(result)
+    let jobs = planned.iter().map(|(item, spec)| async move {
+        let provider = item["provider"].as_str().unwrap_or("");
+        let seat = item["seat"].as_str().unwrap_or("");
+        let attempt = ctx.attempt(if seat.is_empty() { provider } else { seat })?;
+        let result = async {
+            let spec = spec.as_ref().map_err(|failure| anyhow::anyhow!("{failure}"))?;
+            let mut result = configured_request(config, spec, &attempt).await?;
+            result["seat"] = json!(seat);
+            result["providerName"] = config.provider(&spec.provider)?["displayName"].clone();
+            result["status"] = json!("complete");
+            ctx.report(&attempt, result["content"].as_str().unwrap_or(""), &result)?;
+            Ok::<_, anyhow::Error>(result)
         }.await;
-        match result {Ok(result)=>Ok(result),Err(failure)=>{let message=redact(&failure.to_string(),"");attempt.finish(code_of(&failure),json!({"error":message,"complete":false}))?;Ok(json!({"provider":provider,"providerName":provider,"model":item["model"].as_str().unwrap_or("unknown"),"seat":seat,"content":format!("ERROR: {message}"),"error":true,"complete":false,"attemptId":attempt.id,"runId":attempt.run_id,"attempt_id":attempt.id,"run_id":attempt.run_id}))}}
+        match result {
+            Ok(result) => Ok(result),
+            Err(failure) => {
+                let message = redact(&failure.to_string(), "");
+                let calls = attempt.model_calls().unwrap_or(0);
+                attempt.finish(code_of(&failure), json!({"error":message,"complete":false,"model_calls":calls}))?;
+                Ok(json!({"status":code_of(&failure),"provider":provider,"providerName":provider,
+                    "model":item["model"].as_str().unwrap_or("unknown"),"seat":seat,
+                    "content":format!("ERROR: {message}"),"error":true,"complete":false,"model_calls":calls,
+                    "attemptId":attempt.id,"runId":attempt.run_id,"attempt_id":attempt.id,"run_id":attempt.run_id}))
+            }
+        }
     });
     let results = join_all(jobs)
         .await
@@ -1080,8 +1101,7 @@ async fn execute_text(
     }
     let images = read_images(args).await?;
     let positional = args.prompt();
-    let attempt = ctx.attempt(command)?;
-    let mut result = if command == "run" || command == "dispatch" {
+    let spec = if command == "run" || command == "dispatch" {
         let task = &config.profiles["tasks"][&task_name];
         if task.is_null() {
             bail!("Unknown task: {task_name}");
@@ -1143,9 +1163,7 @@ async fn execute_text(
                 spec.timeout_ms / 1000
             ),
         );
-        let mut result = managed_request(config, args, ctx, &spec, &attempt).await?;
-        result["providerName"] = config.provider(&spec.provider)?["displayName"].clone();
-        result
+        spec
     } else {
         let name = alias_name(config, command, args)?;
         let alias = &config.profiles["aliases"][&name];
@@ -1184,11 +1202,14 @@ async fn execute_text(
                 spec.timeout_ms / 1000
             ),
         );
-        let mut result = managed_request(config, args, ctx, &spec, &attempt).await?;
-        result["providerName"] = config.provider(&spec.provider)?["displayName"].clone();
-        result
+        spec
     };
+    let attempt = ctx.attempt(command)?;
+    attempt.update(json!({"model_calls":0}))?;
+    let mut result = managed_request(config, args, ctx, &spec, &attempt).await?;
+    result["providerName"] = config.provider(&spec.provider)?["displayName"].clone();
     bind_invocation(&mut result, ctx, &attempt);
+    result["status"] = json!("complete");
     ctx.report(&attempt, result["content"].as_str().unwrap_or(""), &result)?;
     let output = result_format(&result, args.has("json"))?;
     ctx.publish(&output)?;
@@ -1726,9 +1747,12 @@ pub async fn text_command(config: &Config, command: &str, args: &Args) -> Result
             Ok(rc)
         }
         Err(failure) => {
-            ctx.save_status(
-                json!({"status":code_of(&failure),"complete":false,"error":failure.to_string()}),
-            )?;
+            let mut status =
+                json!({"status":code_of(&failure),"complete":false,"error":failure.to_string()});
+            if let Some(attempt) = ctx.single_failed_attempt() {
+                status["result"] = attempt;
+            }
+            ctx.save_status(status)?;
             ctx.finish(1)?;
             Err(failure)
         }

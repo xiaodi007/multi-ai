@@ -105,6 +105,13 @@ cat reviews/runs/RUN_UUID/disagreements.md
 multi-ai verify --findings review.md --cwd ~/src/project --out verify.md
 ```
 
+### Offline checks in 0.2.6
+
+- Run [`feedback audit --json`](docs/FEEDBACK-EVIDENCE.md) before cleaning outputs. The preview leaves stored feedback and recommendations unchanged.
+- Use `recommend --task-type implement --execution implement --only ROUTES --jobs 1 --json` for a controlled implementation. Check `assigned_jobs` and the excluded routes. A batch task label grants no write access.
+- For a walkthrough, use `review --task-type walkthrough --card CARD --author-run RUN --canary-file PRIVATE.json --format brief` with the authorized prompt, routes and output directory. Keep the answer key outside the material accessible to reviewers. Copy the generation’s `verdicts.tsv`, verify each claim and preview `feedback findings HANDOFF --from reviewed.tsv` before adding `--apply`.
+- Record [technical acceptance and adoption](docs/IMPLEMENTATION-OUTCOMES.md) separately. Check the target branch with `outcome reconcile --run RUN --report ATTEMPT --into REF`. Use [paired trials](docs/PAIRED-EVALUATION.md) to evaluate verified gains and host costs.
+
 ### Delegation
 
 ```sh

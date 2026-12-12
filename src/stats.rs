@@ -58,7 +58,17 @@ fn read_json(path: &Path, invalid: &mut u64) -> Option<Value> {
     }
 }
 
-fn merge(records: &mut BTreeMap<String, Value>, value: &Value, fallback_id: Option<&str>) {
+fn text_failure_status(value: &Value) -> Option<&str> {
+    string(value, &["status"])
+        .filter(|s| !matches!(*s, "ok" | "complete" | "running" | "pending" | "queued"))
+}
+
+fn merge(
+    records: &mut BTreeMap<String, Value>,
+    value: &Value,
+    fallback_id: Option<&str>,
+    text: bool,
+) {
     let Some(id) = string(value, &["attempt_id", "attemptId"]).or(fallback_id) else {
         return;
     };
@@ -66,24 +76,36 @@ fn merge(records: &mut BTreeMap<String, Value>, value: &Value, fallback_id: Opti
         return;
     };
     let record = records.entry(id.into()).or_insert_with(|| json!({}));
+    // A repeated copy of the same text attempt cannot undo an explicit failure.
+    // Policy envelopes on CLI runs retain their existing inner-attempt precedence.
+    let keep_failure =
+        text && text_failure_status(record).is_some() && text_failure_status(value).is_none();
     for (key, item) in fields {
+        if keep_failure && matches!(key.as_str(), "status" | "complete") {
+            continue;
+        }
         if !item.is_null() {
             record[key] = item.clone();
         }
     }
 }
 
-fn merge_tree(records: &mut BTreeMap<String, Value>, value: &Value, fallback_id: Option<&str>) {
-    merge(records, value, fallback_id);
+fn merge_tree(
+    records: &mut BTreeMap<String, Value>,
+    value: &Value,
+    fallback_id: Option<&str>,
+    text: bool,
+) {
+    merge(records, value, fallback_id, text);
     if let Some(result) = value.get("result") {
-        merge_tree(records, result, None);
+        merge_tree(records, result, None, text);
     }
     // Retries and quota failover retain each original attempt in these envelopes.
     // Visit inner attempts last: their status describes the call rather than policy backoff.
     for key in ["results", "route_attempts", "attempts"] {
         if let Some(children) = value[key].as_array() {
             for child in children {
-                merge_tree(records, child, None);
+                merge_tree(records, child, None, text);
             }
         }
     }
@@ -98,16 +120,20 @@ pub(crate) fn route(value: &Value, command: &str) -> String {
     {
         return format!("text:{alias}");
     }
-    if let Some(label) = string(value, &["label"])
-        && ![
-            "run",
-            "dispatch",
-            "review",
-            "verify",
-            "roundtable",
-            "request",
-        ]
-        .contains(&label)
+    if let Some(label) = string(value, &["label"]).or_else(|| {
+        command
+            .starts_with("text:")
+            .then(|| string(value, &["seat"]))
+            .flatten()
+    }) && ![
+        "run",
+        "dispatch",
+        "review",
+        "verify",
+        "roundtable",
+        "request",
+    ]
+    .contains(&label)
     {
         return label.into();
     }
@@ -160,6 +186,68 @@ pub(crate) fn execution_success(value: &Value) -> bool {
     }
     matches!(value["status"].as_str(), Some("ok" | "complete")) && value["complete"] != false
 }
+
+pub(crate) fn execution_failure(value: &Value) -> Option<&str> {
+    if execution_success(value) {
+        return None;
+    }
+    if let Some(reason) = string(value, &["execution_status"]) {
+        return Some(if reason == "ok" { "unknown" } else { reason });
+    }
+    // An old policy-only failure is not evidence of an adapter error.
+    match string(value, &["status"]) {
+        Some("boundary_violation") => None,
+        None | Some("ok" | "complete") => Some("unknown"),
+        reason => reason,
+    }
+}
+
+// Old single-shot text manifests recorded success on the run and completeness on
+// the result. Reject conflicts in each source before relying on the merged view.
+fn infer_text_success(manifest: &Value, records: &mut BTreeMap<String, Value>) {
+    if records.len() != 1 || manifest["status"] != "complete" || manifest["exitCode"] != 0 {
+        return;
+    }
+    let (id, value) = records.iter_mut().next().unwrap();
+    if !value["status"].is_null() || value["complete"] != true {
+        return;
+    }
+    let compatible = |v: &Value| {
+        ["run_id", "runId"]
+            .iter()
+            .all(|k| v[*k].is_null() || v[*k] == manifest["run_id"])
+            && ["attempt_id", "attemptId"]
+                .iter()
+                .all(|k| v[*k].is_null() || v[*k] == *id)
+            && (v["status"].is_null() || matches!(v["status"].as_str(), Some("ok" | "complete")))
+            && (v["complete"].is_null() || v["complete"] == true)
+            && (v["exitCode"].is_null() || v["exitCode"] == 0)
+            && (v["error"].is_null() || v["error"] == false)
+            && (v["finishReason"].is_null() || v["finishReason"] == "stop")
+            && v["partial"] != true
+            && v["cancelled"] != true
+            && v["cached"] != true
+            && v["model_calls"] != 0
+            && ["attempts", "route_attempts", "results"]
+                .iter()
+                .all(|k| v[*k].is_null())
+    };
+    let current = &manifest["current_status"];
+    let reports = manifest["reports"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if reports.len() <= 1
+        && reports
+            .iter()
+            .all(|r| compatible(r) && compatible(&r["result"]))
+        && [manifest, current, &current["result"], value]
+            .into_iter()
+            .all(compatible)
+    {
+        value["status"] = json!("complete");
+    }
+}
 pub(crate) fn local_verification_failed(value: &Value) -> bool {
     value["execution_status"] == "ok"
         && value["verification"]["status"]
@@ -175,13 +263,7 @@ pub(crate) fn has_boundary_warnings(value: &Value) -> bool {
 impl Totals {
     fn add(&mut self, value: &Value) {
         self.attempts += 1;
-        let status = string(value, &["status"]).unwrap_or_else(|| {
-            if value["complete"] == true {
-                "complete"
-            } else {
-                "unknown"
-            }
-        });
+        let status = string(value, &["status"]).unwrap_or("unknown");
         if value["cached"] == true {
             self.cached += 1;
             return;
@@ -208,10 +290,10 @@ impl Totals {
         self.boundary_warnings += u64::from(has_boundary_warnings(value));
         self.attributed_boundaries +=
             u64::from(value["attributed_boundary_count"].as_u64().unwrap_or(0) > 0);
-        if execution_success(value) {
+        if let Some(reason) = execution_failure(value) {
+            *self.failures.entry(reason.into()).or_default() += 1;
+        } else if execution_success(value) {
             self.successful += 1;
-        } else {
-            *self.failures.entry(status.into()).or_default() += 1;
         }
         if let Some(milliseconds) = duration(value) {
             self.timings.push(milliseconds);
@@ -283,22 +365,29 @@ pub(crate) fn records(state: &Path) -> Result<(Vec<RunRecords>, Value)> {
             manifest["status"] = json!("lost");
         }
         let command = manifest["command"].as_str().unwrap_or("");
+        let text = command.starts_with("text:");
         let mut records = BTreeMap::new();
         if let Some(reports) = manifest["reports"].as_array() {
             for report in reports {
                 let mut result = report["result"].clone();
                 if result.is_object() {
+                    if text
+                        && let Some(reason) = text_failure_status(report)
+                        && text_failure_status(&result).is_none()
+                    {
+                        result["status"] = json!(reason);
+                    }
                     for field in ["cached", "model_calls"] {
                         if result[field].is_null() && !report[field].is_null() {
                             result[field] = report[field].clone();
                         }
                     }
-                    merge_tree(&mut records, &result, string(report, &["attempt_id"]));
+                    merge_tree(&mut records, &result, string(report, &["attempt_id"]), text);
                 }
             }
         }
         let current = &manifest["current_status"];
-        merge_tree(&mut records, current, None);
+        merge_tree(&mut records, current, None, text);
         let progress = manifest["outputs"]["progress"].as_str().map(|path| {
             let path = PathBuf::from(path);
             if path.is_absolute() {
@@ -321,11 +410,14 @@ pub(crate) fn records(state: &Path) -> Result<(Vec<RunRecords>, Value)> {
                 }
                 if let Some(metadata) = read_json(&child.path().join("metadata.json"), &mut invalid)
                 {
-                    merge(&mut records, &metadata, child.file_name().to_str());
+                    merge(&mut records, &metadata, child.file_name().to_str(), text);
                 }
             }
         } else {
             missing_progress += 1;
+        }
+        if text {
+            infer_text_success(&manifest, &mut records);
         }
         attempts += records.len();
         let mut values: Vec<_> = records.into_values().collect();

@@ -185,6 +185,8 @@ impl Handoff {
             let mut seat = json!({
                 "route": row["route"], "status": row["status"], "attempt_id": row["attempt_id"],
                 "cached": row["cached"] == true, "role": row["role"],
+                "family":row["family"],"task_type":ctx.task_type,
+                "canary_hits":row["canary_hits"],"canary_total":row["canary_total"],
                 "evidence_sha256": if row["role"] == "dissent" { &dissent_sha256 } else { &evidence_sha256 },
             });
             if row["status"] == "ok" {
@@ -199,18 +201,25 @@ impl Handoff {
                 bodies.push((provider.to_owned(), body.to_owned()));
                 artifacts.push((file, body.to_owned()));
                 artifacts.push((format!("reports/{provider}.md.status.json"), serde_json::to_string_pretty(
-                    &json!({"run_id":run,"attempt_id":row["attempt_id"],"status":"ok","complete":true})
+                    &json!({"run_id":run,"attempt_id":row["attempt_id"],"status":"ok","complete":true,
+                        "task_type":ctx.task_type,"card":status["card"],"report_sha256":seat["report_sha256"]})
                 )?));
             }
             seats.push(seat);
         }
+        let mut files = Vec::new();
         let matching_workspace = self.cwd.as_ref().filter(|cwd| {
             self.workspace.as_ref().is_some_and(|before| {
                 before["files_sha256"].is_string()
-                    && runtime::workspace_identity(cwd, args.get("source-id"), &ctx.excludes)
-                        .ok()
-                        .flatten()
-                        .as_ref()
+                    && runtime::workspace_identity_with_files(
+                        cwd,
+                        args.get("source-id"),
+                        &ctx.excludes,
+                        &mut files,
+                    )
+                    .ok()
+                    .flatten()
+                    .as_ref()
                         == Some(before)
             })
         });
@@ -227,20 +236,13 @@ impl Handoff {
         } else {
             "skipped_no_git_identity"
         };
-        let ledger_author_exclusion = if self.cwd.is_none() {
-            "skipped_no_cwd"
-        } else if crate::ledger::ledger_file().is_none() {
-            "skipped_ledger_disabled"
-        } else if args.has("allow-same-family") {
-            "skipped_allow_same_family"
-        } else {
-            "checked"
-        };
         // Provider order makes source-order ties independent of completion timing.
         bodies.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-        let (mut aligned, sources) = consensus::align_reports(&bodies, args, true)?;
+        let snapshot = matching_workspace.map(|_| files.as_slice());
+        let (mut aligned, sources) =
+            consensus::align_with_workspace(&bodies, args, true, snapshot)?;
         let rows = aligned["rows"].as_array_mut().context("findings missing")?;
-        annotate_rows(rows, matching_workspace.map(PathBuf::as_path));
+        annotate_rows(rows, matching_workspace.map(PathBuf::as_path), snapshot);
         for (index, row) in rows.iter_mut().enumerate() {
             row["finding_id"] = json!(format!("{run}:{}", index + 1));
         }
@@ -295,14 +297,17 @@ impl Handoff {
         });
         let mut envelope = json!({
             "schema_version": 1, "run_id": run, "status": outcome, "dispatch_status": status["status"],
+            "task_type":ctx.task_type,"card":status["card"],"author_run":status["author_run"],
+            "excluded_families":status["excluded_families"],
             "target_seats": status["targetSeats"], "complete_seats": reports.len(),
             "generation": relative, "findings": relative.join("findings.json"),
             "disagreements": relative.join("disagreements.md"),
+            "verdicts":relative.join("verdicts.tsv"),
             "feedback": relative.join("feedback.tsv"), "feedback_reports": relative.join("reports"),
             "evidence": evidence, "seats": seats,
             "workspace_protections":{
                 "source_grounding":source_grounding,
-                "ledger_author_exclusion":ledger_author_exclusion,
+                "ledger_author_exclusion":status["ledger_author_exclusion"],
             },
             "top_findings": top,
             "omitted_findings": omitted,
@@ -326,6 +331,10 @@ impl Handoff {
         ));
         artifacts.push(("disagreements.md".into(), consensus::markdown(&aligned)));
         artifacts.push(("feedback.tsv".into(), feedback));
+        artifacts.push((
+            "verdicts.tsv".into(),
+            crate::verdicts::template(&envelope, &findings)?,
+        ));
         let staged = root.join("runs").join(format!(".handoff-{run}"));
         fs::DirBuilder::new().mode(0o700).create(&staged)?;
         let write_result = (|| -> Result<()> {
@@ -515,11 +524,30 @@ enum Source {
     Unavailable,
 }
 impl Source {
-    fn load(cwd: &Path, path: &str) -> Self {
-        if packet::exclusion_reason(Path::new(path)).is_some() {
+    fn load(cwd: &Path, path: &str, files: Option<&[(String, String)]>) -> Self {
+        if packet::validate_relative(path).is_err()
+            || packet::exclusion_reason(Path::new(path)).is_some()
+        {
             return Self::Unavailable;
         }
+        let mut expected = None;
+        if let Some(files) = files {
+            let Ok(i) = files.binary_search_by(|(name, _)| name.as_str().cmp(path)) else {
+                return Self::Missing;
+            };
+            if !path.contains('/')
+                && files
+                    .iter()
+                    .any(|(other, _)| other != path && Path::new(other).ends_with(path))
+            {
+                return Self::Unavailable;
+            }
+            expected = Some(&files[i].1);
+        }
         match packet::read_beneath(cwd, path, packet::MAX_FILE_BYTES) {
+            Ok(bytes) if expected.is_some_and(|sha| runtime::sha256(&bytes) != *sha) => {
+                Self::Unavailable
+            }
             Ok(bytes) => String::from_utf8(bytes).map_or(Self::Unavailable, Self::Text),
             Err(error)
                 if error
@@ -563,13 +591,13 @@ impl<'a> Location<'a> {
     }
 }
 
-fn annotate_rows(rows: &mut [Value], cwd: Option<&Path>) {
+fn annotate_rows(rows: &mut [Value], cwd: Option<&Path>, files: Option<&[(String, String)]>) {
     let mut last: Option<(String, Source)> = None;
     for row in rows {
         let Location { path, start, end } = Location::from_row(row);
         let (anchor, grounded) = if let Some(cwd) = cwd {
             if last.as_ref().is_none_or(|(previous, _)| previous != path) {
-                last = Some((path.to_owned(), Source::load(cwd, path)));
+                last = Some((path.to_owned(), Source::load(cwd, path, files)));
             }
             match &last.as_ref().unwrap().1 {
                 Source::Text(text) => match (start, end) {
@@ -786,6 +814,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn source_grounding_requires_a_matching_snapshot_and_safe_path() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("allowed.rs"), "after").unwrap();
+        fs::write(temp.path().join("ignored.rs"), "ignored").unwrap();
+        std::os::unix::fs::symlink("allowed.rs", temp.path().join("link.rs")).unwrap();
+        let files = [
+            ("allowed.rs".to_owned(), runtime::sha256(b"before")),
+            ("link.rs".to_owned(), runtime::sha256(b"after")),
+        ];
+        let mut rows = [
+            json!({"location":"allowed.rs:1"}),
+            json!({"location":"ignored.rs:1"}),
+            json!({"location":"link.rs:1"}),
+        ];
+        annotate_rows(&mut rows, Some(temp.path()), Some(&files));
+        assert!(
+            rows.iter()
+                .all(|row| row["source_span_sha256"].is_null() && row["ungrounded"] != false)
+        );
+    }
+
+    #[test]
     fn distinguish_invalid_locations_from_unchecked_sources() {
         let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join("a.rs"), "line one\nline two\n").unwrap();
@@ -802,7 +852,7 @@ mod tests {
             json!({"location":"big.rs:1"}),
             json!({"location":"../outside.rs:1"}),
         ];
-        annotate_rows(&mut rows, Some(temp.path()));
+        annotate_rows(&mut rows, Some(temp.path()), None);
         assert_eq!(rows[0]["ungrounded"], false);
         assert_eq!(rows[1]["ungrounded"], true);
         assert_eq!(rows[2]["ungrounded"], true);
@@ -828,7 +878,7 @@ mod tests {
             json!({"location":"a.rs:1-999","summary":"range invalid"}),
             json!({"location":"missing.rs","summary":"file missing"}),
         ];
-        annotate_rows(&mut rows, Some(temp.path()));
+        annotate_rows(&mut rows, Some(temp.path()), None);
         assert_eq!(rows[0]["ungrounded"], false);
         assert_eq!(rows[1]["ungrounded"], false);
         assert_eq!(rows[2]["ungrounded"], true);
@@ -1241,7 +1291,7 @@ mod tests {
         let mut rows = report["rows"].as_array().unwrap().clone();
         assert_eq!(report["unaligned"].as_array().unwrap().len(), 2);
         assert_eq!(rows.len(), 3);
-        annotate_rows(&mut rows, Some(temp.path()));
+        annotate_rows(&mut rows, Some(temp.path()), None);
         assert_eq!(rows[0]["location"], "docker/Dockerfile");
         assert_eq!(rows[0]["ungrounded"], false);
         assert_eq!(rows[1]["location"], "src/a.rs");

@@ -132,3 +132,12 @@ CLI 配置身份发现受工作树根和 HOME 约束；cwd 不在 HOME 下时只
 - 新离线脚本 `backfill-codex-model.py`，默认预演。
 - 子命令 `--help`（及 `help CMD`）列出与参数校验同一张表的可用参数。
 - 新离线命令 `consensus`：多份复核报告按 文件:行号 对照一致与分歧。
+
+## 0.2.6 工作树增量
+
+- `feedback audit`、`feedback findings`、`outcome reconcile` 均可离线只读。原件优先，旧记录不默认恢复。新记录留存策略与停用方式见[反馈证据说明](FEEDBACK-EVIDENCE.md)。
+- text、llm-run 成功结果新增状态，保留正文、JSON 输出位置、毫秒单位和别名。只在统计读取时为证据充分的旧单席补判，不写回。新 `review/dispatch` 按 kind 分类，`verify` 记 verify，显式值优先。旧 dispatch 不回填。dispatch 与 review 一样记录跨会话账本事件。
+- `review --canary-file` 逐席按完整正文核验。分代交接保留旧 `feedback.tsv` 表头、报告 ID 和导入方式。新 `verdicts.tsv` 表头依次为 `finding_id seat byte_start byte_end issue_id verdict evidence screen_min`，列间为 Tab。用 `feedback findings HANDOFF --from FILE` 预览，显式 `--apply` 才保存。只支持有本地清单绑定的新分代，旧分代仍可按原方式回读或录报告反馈。分类及汇总口径见[命令参考](REFERENCE.md#逐项核验和去重)。各席主张与问题归属独立保存，不自动修改旧分数。
+- 推荐默认普通批次标签。受控实施显式使用 `recommend --task-type implement --execution implement`。不合格者列入 excluded，可能没有任何分配。空 `--only` 会报错。不同入口的实施历史分开判断，未知身份不选为受控主力。
+- 实施新增可选 `--expect-changes`，报告反馈增加 `technical` 与 `adoption`，保留旧 outcome 和追加更正规则。Git 对账不应用建议，`outcome suggest --apply` 保持既有范围。无报告超时的差量使用 `outcome salvage` 独立记载，验证方式见[实施结局说明](IMPLEMENTATION-OUTCOMES.md)。所有确认开关只能作为标志使用。
+- 版本变化按既有规则使旧缓存不能直接复用。新缓存校验运行和尝试身份、完整状态及正文哈希。圆桌另核对各席结果哈希。缓存失配可能产生新的请求，执行前重新核对预算。原分代沿用原文偏移和 ID，新分组保留各席引用，待定意见不计为明确反对。

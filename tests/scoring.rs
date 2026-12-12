@@ -817,3 +817,82 @@ fn defect_tag_synonyms_merge_and_none_is_not_a_defect() {
     assert_eq!(tag("none"), None);
     assert_eq!(tag(""), None);
 }
+
+#[test]
+fn controlled_recommendation_never_assigns_an_unsupported_route() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    setup(root);
+    let tags = value(command(
+        root,
+        &[
+            "recommend",
+            "--task-type",
+            "implement",
+            "--only",
+            "good",
+            "--jobs",
+            "3",
+            "--json",
+        ],
+    ));
+    assert_eq!(tags["routes"][0]["jobs"], 3);
+    assert_eq!(tags["execution"], "batch");
+    assert_eq!(tags["routes"][0]["implementation"]["available"], false);
+    let guarded = value(command(
+        root,
+        &[
+            "recommend",
+            "--task-type",
+            "implement",
+            "--execution",
+            "implement",
+            "--only",
+            "good",
+            "--jobs",
+            "3",
+            "--json",
+        ],
+    ));
+    assert_eq!(guarded["assigned_jobs"], 0);
+    assert_eq!(guarded["unassigned_jobs"], 3);
+    assert_eq!(guarded["excluded"][0]["route"], "good");
+    assert_eq!(guarded["excluded"][0]["jobs"], 0);
+    assert!(
+        guarded["excluded"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("adapter")
+    );
+    assert!(guarded["routes"].as_array().unwrap().is_empty());
+    assert!(guarded["primary"].is_null());
+    assert!(
+        !command(
+            root,
+            &[
+                "recommend",
+                "--task-type",
+                "review",
+                "--execution",
+                "implement"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !command(
+            root,
+            &[
+                "recommend",
+                "--task-type",
+                "implement",
+                "--execution",
+                "implement",
+                "--only"
+            ]
+        )
+        .status
+        .success()
+    );
+}

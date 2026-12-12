@@ -1,6 +1,6 @@
 [package]
 name = "multi-ai"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2024"
 rust-version = "1.89"
 description = "Rust-native multi-model CLI: controlled, auditable cross-model review and delegation for coding agents"
@@ -31,3 +31,8 @@ tempfile = "3"
 [profile.release]
 lto = "thin"
 strip = true
+
+# Debug CLI processes verify the full executable for cache identity. Keep the
+# digest fast enough that concurrent offline fixtures can reach their adapters.
+[profile.dev.package.sha2]
+opt-level = 3

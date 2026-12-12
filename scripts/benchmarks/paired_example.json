@@ -1,0 +1,51 @@
+[
+  {
+    "task": "fictional-only",
+    "size": "state",
+    "version": "v1",
+    "order": "ABC",
+    "snapshot_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "scope_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "rubric_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "host_model": "fixture-host@v1",
+    "critical": ["stale"],
+    "A_B_equivalent": true,
+    "A": {
+      "technical": "passed", "quality": "pass", "evidence": "fixture-A-tests",
+      "screen_min": 2, "rework_min": 1, "takeover_min": 0,
+      "host": {"input_tokens": 100, "cached_input_tokens": 30, "output_tokens": 20},
+      "findings": [{"issue_id": "stale", "verdict": "defect", "accepted": true, "evidence": "fixture-A-switch"}]
+    },
+    "B": {
+      "technical": "passed", "quality": "pass", "evidence": "fixture-B-tests",
+      "author_family": "implementer", "adoption": "adopted",
+      "artifact_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "screen_min": 3, "rework_min": 0, "takeover_min": 0,
+      "host": {"input_tokens": 70, "cached_input_tokens": 25, "output_tokens": 20},
+      "attempts": [
+        {"route": "fixture-first", "model": "example-b", "family": "implementer", "status": "ok",
+         "wait_s": 40, "input_tokens": 150, "cached_input_tokens": 35, "output_tokens": 50}
+      ],
+      "findings": [
+        {"issue_id": "stale", "verdict": "defect", "accepted": true, "evidence": "fixture-B-switch"},
+        {"issue_id": "stale", "verdict": "duplicate", "evidence": "fixture-B-switch"},
+        {"issue_id": "boundary", "verdict": "false_positive", "evidence": "fixture-B-counterclaim"}
+      ]
+    },
+    "C": {
+      "technical": "passed", "quality": "pass", "evidence": "fixture-C-tests",
+      "artifact_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "screen_min": 4, "rework_min": 2, "takeover_min": 0,
+      "host": {"input_tokens": 60, "cached_input_tokens": 5, "output_tokens": 10},
+      "attempts": [
+        {"route": "fixture-second", "model": "example-c", "family": "critic", "status": "ok",
+         "wait_s": 37, "input_tokens": 200, "cached_input_tokens": 0, "output_tokens": 30}
+      ],
+      "findings": [
+        {"issue_id": "stale", "verdict": "defect", "accepted": true, "evidence": "fixture-C-switch"},
+        {"issue_id": "boundary", "verdict": "defect", "accepted": true, "evidence": "fixture-C-last-item"},
+        {"issue_id": "boundary", "verdict": "defect", "accepted": true, "evidence": "fixture-C-singleton"}
+      ]
+    }
+  }
+]

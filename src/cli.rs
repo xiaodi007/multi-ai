@@ -62,6 +62,7 @@ fn command_options(command: &str, implement: bool) -> Option<&'static [&'static 
             "background",
         ],
         "review" | "dispatch" => &[
+            "canary-file",
             "task-type",
             "rate-limit-retries",
             "retry-delay-ms",
@@ -128,7 +129,7 @@ fn command_options(command: &str, implement: bool) -> Option<&'static [&'static 
         "consensus" => &["out", "state-dir"],
         "handoff" => &["finding", "max-bytes"],
         "scorecard" => &["state-dir", "task-type", "since"],
-        "recommend" => &["task-type", "jobs", "only", "exclude", "cwd"],
+        "recommend" => &["task-type", "execution", "jobs", "only", "exclude", "cwd"],
         "usage" | "status" => &[],
         "reset" => &["all"],
         "routes" => &["task-type"],
@@ -142,9 +143,22 @@ fn command_options(command: &str, implement: bool) -> Option<&'static [&'static 
             "brief",
             "task-type",
         ],
-        "outcome" => &["run", "report", "into", "all", "apply"],
+        "outcome" => &[
+            "run",
+            "report",
+            "into",
+            "all",
+            "apply",
+            "adoption",
+            "delta",
+            "evidence",
+            "source",
+            "human-confirmed",
+        ],
         "stop" => &["list"],
         "feedback" => &[
+            "apply",
+            "state-dir",
             "batch",
             "from",
             "run",
@@ -158,6 +172,8 @@ fn command_options(command: &str, implement: bool) -> Option<&'static [&'static 
             "screen-min",
             "rework-min",
             "outcome",
+            "technical",
+            "adoption",
             "rework-items",
             "rework-rounds",
             "defect-tags",
@@ -174,6 +190,7 @@ fn command_options(command: &str, implement: bool) -> Option<&'static [&'static 
             "path-prepend",
             "watch",
             "allow-dirty",
+            "expect-changes",
             "network",
             "trust-hooks",
             "hook-timeout",
@@ -202,6 +219,9 @@ fn validate_review_args(command: &str, args: &Args) -> Result<()> {
         return Ok(());
     };
     for flag in [
+        "apply",
+        "human-confirmed",
+        "expect-changes",
         "network",
         "trust-hooks",
         "with-consensus",
@@ -268,11 +288,11 @@ fn help_app() -> Command {
         ),
         (
             "feedback",
-            "按报告代录反馈；--run ID --report ID --evidence TEXT",
+            "audit [--state-dir DIR] [--json] 只读预演。findings HANDOFF [--from verdicts.tsv] [--apply] 核对逐项裁决。按报告代录反馈可用 --run ID --report ID --evidence TEXT",
         ),
         (
             "outcome",
-            "git 推断实施 outcome；suggest --run RUN --report ATTEMPT --into REF [--all] [--apply]",
+            "suggest|reconcile --run RUN --report ATTEMPT --into REF（或 --all）。仅 suggest 可 --apply。salvage --run RUN --report ATTEMPT --adoption adopted|partial --delta TEXT --evidence TEXT 记录超时后采用",
         ),
         ("probe", "显式探测通路并调用模型"),
         ("usage", "查看已有账户额度"),
@@ -288,7 +308,7 @@ fn help_app() -> Command {
         ),
         (
             "recommend",
-            "按成绩单建议分配；--task-type X --jobs N --json",
+            "默认按普通批次标签分配，受控实施加 --execution implement。--task-type X --jobs N --json",
         ),
         ("reset", "清指定额度池冷却"),
         ("stop", "按账本编号结束本机一个未结束的运行；--list 列出"),
@@ -333,6 +353,9 @@ fn print_help(topic: Option<&str>, legacy: Option<&str>) -> Result<()> {
                         list.push(flag);
                     }
                 }
+                if crate::ledger::tracked(lookup) {
+                    list.push("--card".into());
+                }
                 let label = if implement {
                     "delegate implement"
                 } else {
@@ -342,6 +365,11 @@ fn print_help(topic: Option<&str>, legacy: Option<&str>) -> Result<()> {
             }
         }
         println!();
+    }
+    if topic == Some("feedback") {
+        println!(
+            "逐项核验可复制同代 verdicts.tsv，再用 feedback findings runs/RUN_UUID/handoff.json --from reviewed.tsv [--apply]。前四列保留原值，另填 issue_id、verdict、evidence 和可选 screen_min。分类取 defect/test/docs/design/false_positive/duplicate/pending。默认预览，不改变报告级评分。"
+        );
     }
     if topic == Some("batch") {
         println!(
@@ -353,7 +381,7 @@ fn print_help(topic: Option<&str>, legacy: Option<&str>) -> Result<()> {
         );
     } else if topic == Some("scorecard") || topic == Some("recommend") {
         println!(
-            "multi-ai scorecard [--task-type X] [--since YYYY-MM-DD] [--state-dir DIR] [--json]\nmulti-ai recommend --task-type X [--jobs N] [--cwd DIR] [--only ROUTE…] [--exclude ROUTE…] [--json]\n按真实调用、绑定报告的宿主反馈及金丝雀汇总。至少5次调用、5份成对核验和5份金丝雀报告才可比较；否则不下结论。附和率=诱饵被判真问题÷（附和＋抵抗），少于5次判定写样本不足。约20%探索；冷却/本地缺失通路排除。小批次按历史样本补探索欠额。"
+            "multi-ai scorecard [--task-type X] [--since YYYY-MM-DD] [--state-dir DIR] [--json]\nmulti-ai recommend --task-type X [--execution batch|implement] [--jobs N] [--cwd DIR] [--only ROUTE…] [--exclude ROUTE…] [--json]\n按真实调用、绑定报告的宿主反馈及金丝雀汇总。至少5次调用、5份成对核验和5份金丝雀报告才可比较；否则不下结论。附和率=诱饵被判真问题÷（附和＋抵抗），少于5次判定写样本不足。约20%探索；冷却/本地缺失通路排除。小批次按历史样本补探索欠额。"
         );
     } else if topic == Some("pack") || topic == Some("delegate") {
         println!(
@@ -368,7 +396,7 @@ fn print_help(topic: Option<&str>, legacy: Option<&str>) -> Result<()> {
         );
     } else {
         println!(
-            "示例：\n  multi-ai routes --json\n  multi-ai run kimi-k3-cli --prompt-file evidence.md --cwd /path/to/repo --out review.md\n  multi-ai review --input evidence.md --text-ready --outdir reviews --seats 2\n  multi-ai verify --findings review.md --cwd /path/to/repo --out verify.md\n  multi-ai text glm --input evidence.md --out answer.md\n\nrun/review/verify：--timeout、--headers-timeout、--idle-timeout 单位秒。\n--only ROUTE… / --exclude ROUTE…；--no-metered；--agentic；--resume。\nreview/verify：--exclude-family FAMILY… / --author-run RUN_ID 排除实施方家族；账本里 --cwd 有实施记录时默认排除，--allow-same-family 放开。\nrun/review/verify：发送前 lint 宿主结论句式（stderr 警告，--strict-blind 拦截）；<!-- host-claim -->…<!-- /host-claim --> 段剔除后发送，原文留在运行目录 host-claims.json。\nAPI只读实际附带的正文，不能读取cwd路径；客户原件仅在明确授权范围使用。\n反馈：multi-ai feedback --run UUID --report ATTEMPT-ID --accepted N --evidence TEXT\n  [--false-positive N --duplicate N --uncertain N --screen-min N --rework-min N]\n实施反馈：[--outcome merged|merged-after-rework|discarded --rework-items N --rework-rounds N --defect-tags tag1,tag2]\n批量反馈：multi-ai feedback --batch OUTDIR --from verdicts.tsv（id accepted false_positive uncertain evidence；Tab分隔；可选 screen_min rework_min outcome rework_items rework_rounds defect_tags）\nrun/review/verify/batch/delegate 接受 --task-type X 与可选 --card CARD；run --canary-file FILE 接收本地已知答案 JSON 数组，不发送给模型。\n默认source=agent；人工决定需 --source human --human-confirmed 与明确用户证据。\n顺序复用自动保留历史；同输出并发立即失败；旧引擎缓存失配可能重新请求。\nreview --dry-run 保留额度采集行为；需要纯离线检查使用 routes 或 doctor。"
+            "示例：\n  multi-ai routes --json\n  multi-ai run kimi-k3-cli --prompt-file evidence.md --cwd /path/to/repo --out review.md\n  multi-ai review --input evidence.md --text-ready --outdir reviews --seats 2\n  multi-ai verify --findings review.md --cwd /path/to/repo --out verify.md\n  multi-ai text glm --input evidence.md --out answer.md\n\nrun/review/verify：--timeout、--headers-timeout、--idle-timeout 单位秒。\n--only ROUTE… / --exclude ROUTE…；--no-metered；--agentic；--resume。\nreview/verify：--exclude-family FAMILY… / --author-run RUN_ID 排除实施方家族；账本里 --cwd 有实施记录时默认排除，--allow-same-family 放开。\nrun/review/verify：发送前 lint 宿主结论句式（stderr 警告，--strict-blind 拦截）；<!-- host-claim -->…<!-- /host-claim --> 段剔除后发送，原文留在运行目录 host-claims.json。\nAPI只读实际附带的正文，不能读取cwd路径；客户原件仅在明确授权范围使用。\n反馈：multi-ai feedback --run UUID --report ATTEMPT-ID --accepted N --evidence TEXT\n  [--false-positive N --duplicate N --uncertain N --screen-min N --rework-min N]\n实施反馈：[--technical passed|failed] [--adoption adopted|partial|deferred|discarded] [--outcome merged|merged-after-rework|discarded --rework-items N --rework-rounds N --defect-tags tag1,tag2]\n批量反馈：multi-ai feedback --batch OUTDIR --from verdicts.tsv（id accepted false_positive uncertain evidence；Tab分隔；可选 screen_min rework_min outcome rework_items rework_rounds defect_tags）\nrun/review/verify/batch/delegate 接受 --task-type X 与可选 --card CARD；run/review --canary-file FILE 接收本地已知答案 JSON 数组，不发送给模型。\n默认source=agent；人工决定需 --source human --human-confirmed 与明确用户证据。\n顺序复用自动保留历史；同输出并发立即失败；旧引擎缓存失配可能重新请求。\nreview --dry-run 保留额度采集行为；需要纯离线检查使用 routes 或 doctor。"
         );
     }
     Ok(())
@@ -397,9 +425,9 @@ fn doctor(config: &Config, args: &Args) -> Result<i32> {
     }
     for route in &config.routes {
         if (!only.is_empty() && !only.contains(&route.id))
-            || args
-                .get("task-type")
-                .is_some_and(|task| !route.fits_task(task))
+            || args.get("task-type").is_some_and(|task| {
+                !(route.fits_task(task) || args.has("brief") && task == "implement")
+            })
         {
             continue;
         }
@@ -433,9 +461,15 @@ fn doctor(config: &Config, args: &Args) -> Result<i32> {
         let ready: Vec<_> = rows
             .iter()
             .filter(|row| {
-                row["ready_to_attempt"] == true
-                    && (args.get("task-type") != Some("implement")
-                        || row["delegation"]["available"] == true)
+                if args.get("task-type") == Some("implement") {
+                    row["delegation"]["roles"] == json!(["implement"])
+                        && row["delegation"]["available"] == true
+                        && row["pool"]
+                            .as_str()
+                            .is_some_and(|pool| crate::review::blocked(pool).is_none())
+                } else {
+                    row["ready_to_attempt"] == true
+                }
             })
             .map(|row| {
                 json!({
@@ -549,7 +583,7 @@ fn install_config(args: &Args) -> Result<i32> {
 }
 
 pub async fn main_entry(argv: Vec<String>) -> Result<i32> {
-    let ledger = crate::ledger::Ledger::start(&argv);
+    let ledger = crate::ledger::Ledger::start(&argv)?;
     let result = main_entry_inner(argv).await;
     if let Some(ledger) = ledger {
         ledger.finish(match &result {
@@ -650,6 +684,12 @@ async fn main_entry_inner(argv: Vec<String>) -> Result<i32> {
         return crate::ledger::stop_command(&args);
     }
     if command == "feedback" {
+        if args.positional.first().is_some_and(|v| v == "findings") {
+            return crate::verdicts::command(&args);
+        }
+        if args.has("apply") {
+            bail!("--apply is only for feedback findings");
+        }
         return runtime::feedback_command(&args);
     }
     if command == "pack" {

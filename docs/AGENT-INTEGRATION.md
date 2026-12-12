@@ -74,3 +74,31 @@ skill 安装输出独立的 `BACKUP_DIR=…`，回退命令是：
 ```sh
 sh tests/test-agent-skills.sh
 ```
+
+## 在隔离目录接入走查
+
+下游脚本由业务仓维护。先将脱敏名单从可清理的输出目录迁到独立持久配置，保留缺失、空名单、命中敏感词时停止的门禁。下面是对现有打包脚本的接入示意。只在通过项目规则、材料和通路均已获授权后派发。
+
+```sh
+export WALKTHROUGH_TERMS="$HOME/.config/project/walkthrough-terms"
+test -s "$WALKTHROUGH_TERMS" || { echo '打包前阻断，未派发' >&2; exit 1; }
+# 调用项目原有打包和敏感词检查。检查失败立即退出，名单和答案留在工作目录外。
+# 单通路需由宿主在派发前另核对作者与全部主备通路的家族。
+multi-ai run "$ROUTE" --cwd "$SNAPSHOT" --prompt-file "$BRIEF" \
+  --card "$CARD" --task-type walkthrough --out "$OUT/findings.md"
+```
+
+需要工具排除作者、使用备援或填写逐项裁决时，改用下面的入口。两个示例按需选一个。这里以一席加显式备援为例，额外挑战席需另有授权和不同的额度池。
+
+```sh
+multi-ai review --cwd "$SNAPSHOT" --prompt-file "$BRIEF" \
+  --only "$REVIEWER" --fallback "$BACKUP" --author-run "$AUTHOR_RUN" \
+  --task-type walkthrough --card "$CARD" --seats 1 --strict-blind \
+  --canary-file "$PRIVATE_CHECKS" --outdir "$OUT" --format brief
+```
+
+- CLI 的工作目录仅放授权材料。API 需附完整可读正文，必要时用 `--input` 和 `--text-ready`。没有已知答案时去掉金丝雀参数。不要附历史结论、其他评委答案、作者报告或脱敏名单。
+- `--author-run` 找不到作者时会停止。只有已知作者家族时才可改用 `--exclude-family`。与原仓隔离或缺少账本记录均不能证明独立性。记录同源、异家族或未知。
+- 按本次返回的分代路径读取 `handoff.json`。失败时顶层仍可能指向上一次成功的交付。每席用 `handoff show` 回读，复制同代 `verdicts.tsv` 填写核验结果，执行 `feedback findings HANDOFF --from reviewed.tsv` 预演。核对后加 `--apply`。报告级评分另填 `feedback.tsv`，仅按已知数量录入。
+- 后续跟踪连续 10 次走查，在项目记录中逐项保留任务卡、打包前阻断原因、派发及完成状态、待核验数量、作者家族依据、运行与尝试 ID、完成席位、反馈状态和核验分钟。以完成数为分母核对分类及有效反馈同时覆盖率。打包前阻断、跳过和缓存不算新模型失败。
+- Codex 用 `$multi-ai`，Claude Code 用 `/multi-ai`。两者均先检查当前宿主及作者的真实模型家族，Claude 外壳要看实际供应商。小检索直接完成，边界清楚的改动只派一份实现。高风险变更再对同一差量安排异家族独立反例检查。宿主用源码、失败复现和门禁决定技术结论，业务采用交给有决定权的人。

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, fs,
-    path::Path,
+    path::{Path, PathBuf},
 };
 use uuid::Uuid;
 
@@ -115,20 +115,25 @@ fn artifact(
     Ok(bytes)
 }
 
-fn show(path: &Path, finding: &str, max_bytes: usize) -> Result<String> {
+pub(crate) struct Generation {
+    pub root: PathBuf,
+    pub manifest: Value,
+    pub entries: Value,
+    pub digest: String,
+}
+
+pub(crate) fn load_generation(path: &Path) -> Result<Generation> {
     let (root, run) = generation_at(path)?;
     // The caller chooses the output directory. Keep everything below it fd-relative.
     let root = fs::canonicalize(root).context(INVALID_GENERATION)?;
     let generation = format!("runs/{run}");
-    let manifest: Value = serde_json::from_slice(
-        &packet::read_beneath(
-            &root,
-            &format!("{generation}/handoff.json"),
-            MAX_ARTIFACT_BYTES,
-        )
-        .context(INVALID_GENERATION)?,
+    let bytes = packet::read_beneath(
+        &root,
+        &format!("{generation}/handoff.json"),
+        MAX_ARTIFACT_BYTES,
     )
     .context(INVALID_GENERATION)?;
+    let manifest: Value = serde_json::from_slice(&bytes).context(INVALID_GENERATION)?;
     let status = manifest["status"]
         .as_str()
         .filter(|status| ["complete", "partial", "failed"].contains(status))
@@ -151,6 +156,26 @@ fn show(path: &Path, finding: &str, max_bytes: usize) -> Result<String> {
     if entries["schema_version"] != 1 || entries["run_id"] != run || entries["status"] != status {
         bail!(INVALID_GENERATION);
     }
+    Ok(Generation {
+        root,
+        manifest,
+        entries,
+        digest: runtime::sha256(&bytes),
+    })
+}
+
+fn show(path: &Path, finding: &str, max_bytes: usize) -> Result<String> {
+    let Generation {
+        root,
+        manifest,
+        entries,
+        ..
+    } = load_generation(path)?;
+    let run = &manifest["run_id"];
+    let status = &manifest["status"];
+    let generation = manifest["generation"]
+        .as_str()
+        .context(INVALID_GENERATION)?;
     let mut matches = ["rows", "unaligned"]
         .into_iter()
         .flat_map(|key| {
@@ -198,7 +223,7 @@ fn show(path: &Path, finding: &str, max_bytes: usize) -> Result<String> {
         }
         let body = artifact(
             &root,
-            &generation,
+            generation,
             &manifest,
             &name,
             remaining,

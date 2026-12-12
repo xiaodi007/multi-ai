@@ -35,6 +35,7 @@ impl Args {
             "agentic",
             "ignore-cooldown",
             "allow-dirty",
+            "expect-changes",
             "network",
             "allow-same-family",
             "strict-blind",
@@ -124,6 +125,26 @@ impl Args {
             Some(v) => Ok(v.parse()?),
             None => Ok(default),
         }
+    }
+    /// Classify new runs only. Historical dispatch records may not identify their kind.
+    pub(crate) fn task_type(&self, command: &str) -> Option<&str> {
+        self.get("task-type").or_else(|| match command {
+            "review" | "dispatch" => match self.get("kind").unwrap_or("review") {
+                kind @ ("review" | "explore" | "verify") => Some(kind),
+                _ => None,
+            },
+            "verify" => Some("verify"),
+            "implement" => Some("implement"),
+            "delegate" if self.positional.first().is_some_and(|v| v == "implement") => {
+                Some("implement")
+            }
+            _ => None,
+        })
+    }
+    pub(crate) fn card(&self) -> Option<String> {
+        self.get("card")
+            .map(str::to_owned)
+            .or_else(|| std::env::var("AI_LEDGER_CARD").ok())
     }
     pub fn prompt(&self) -> String {
         self.positional.join(" ")

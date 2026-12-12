@@ -1108,6 +1108,19 @@ pub(crate) fn append_material(
     Ok((prompt, report))
 }
 fn read_prompt(args: &Args, skip: usize) -> Result<(String, crate::blind::Report)> {
+    if let Some(path) = args.get("canary-file") {
+        use std::os::unix::fs::MetadataExt;
+        let hidden = fs::metadata(path)?;
+        for file in ["input", "background", "prompt-file"]
+            .into_iter()
+            .flat_map(|k| args.all(k))
+        {
+            let material = fs::metadata(file)?;
+            if (material.dev(), material.ino()) == (hidden.dev(), hidden.ino()) {
+                bail!("--canary-file must be separate from prompt and attached materials");
+            }
+        }
+    }
     let (source, prompt) = if let Some(p) = args.get("prompt-file") {
         (p.to_owned(), fs::read_to_string(p)?)
     } else if let Some(p) = args.get("prompt") {
@@ -1119,7 +1132,16 @@ fn read_prompt(args: &Args, skip: usize) -> Result<(String, crate::blind::Report
         std::io::stdin().read_to_string(&mut p)?;
         ("stdin".to_owned(), p)
     };
-    append_material(&source, prompt, true, args)
+    let (prompt, report) = append_material(&source, prompt, true, args)?;
+    if let Some(file) = args.get("canary-file") {
+        // Also cover a redirected stdin or an unchanged copy in the attachments.
+        let private = fs::read_to_string(file)?;
+        let answers = private.trim();
+        if !answers.is_empty() && answers != "[]" && prompt.contains(answers) {
+            bail!("--canary-file must be separate from prompt and attached materials");
+        }
+    }
+    Ok((prompt, report))
 }
 fn cache_path(ctx: &OutputContext, r: &Route) -> Option<PathBuf> {
     ctx.outdir
@@ -2038,7 +2060,8 @@ async fn dispatch(config: &Config, args: &Args, legacy: bool) -> Result<i32> {
         &fallback
     };
     // Resolved before any quota collection or model call; an unknown author run fails here.
-    let families = crate::family::resolve(config, args)?.list();
+    let exclusion = crate::family::resolve(config, args)?;
+    let families = exclusion.list();
     let want = if args.has("seats") {
         args.number("seats", defaults)? as usize
     } else if !only.is_empty() {
@@ -2127,8 +2150,8 @@ async fn dispatch(config: &Config, args: &Args, legacy: bool) -> Result<i32> {
         }
         eprintln!("没有可用席位；查看multi-ai status。未冷却不代表已验证健康。");
         if let Some(c) = ctx {
-            let status =
-                json!({"status":"incomplete","targetSeats":want,"completedSeats":0,"results":[]});
+            let status = json!({"status":"incomplete","targetSeats":want,"completedSeats":0,"results":[],
+                    "task_type":c.task_type,"card":args.card(),"author_run":args.get("author-run"),"excluded_families":families});
             c.save_status(status.clone())?;
             let envelope = if let Some(handoff) = handoff {
                 Some(handoff.stage(
@@ -2255,6 +2278,7 @@ async fn dispatch(config: &Config, args: &Args, legacy: bool) -> Result<i32> {
             continue;
         };
         let mut v=response.unwrap_or_else(|e|json!({"provider":name(&r,legacy),"route":r.id,"pool":r.pool,"family":r.family,"label":r.label,"status":"error","output":"","error":format!("{e:#}"),"seconds":0.0}));
+        v["task_type"] = json!(ctx.task_type);
         let is_dissent = dissent_holder.as_deref() == Some(r.id.as_str());
         if is_dissent {
             v["role"] = json!("dissent");
@@ -2315,7 +2339,9 @@ async fn dispatch(config: &Config, args: &Args, legacy: bool) -> Result<i32> {
         ctx.save_status(json!({"status":"running","targetSeats":want,"completedSeats":done.len(),"results":results.iter().map(without_output).collect::<Vec<_>>()}))?;
     }
     let complete = done.len() >= want && !stopped;
-    let mut status = json!({"status":if stopped{"cancelled"}else if complete{"complete"}else{"incomplete"},
+    let mut status = json!({"task_type":ctx.task_type,"card":args.card(),"author_run":args.get("author-run"),"excluded_families":families,
+        "ledger_author_exclusion":exclusion.ledger_author_exclusion,
+        "status":if stopped{"cancelled"}else if complete{"complete"}else{"incomplete"},
         "targetSeats":want,"completedSeats":done.len(),"results":results.iter().map(without_output).collect::<Vec<_>>()});
     let result = if let Some(handoff) = handoff {
         let envelope = handoff.stage(
@@ -2326,6 +2352,7 @@ async fn dispatch(config: &Config, args: &Args, legacy: bool) -> Result<i32> {
             sha(prompt.as_bytes()),
             sha(dissent_prompt.as_bytes()),
         )?;
+        status["handoff_sha256"] = json!(runtime::sha256(&serde_json::to_vec_pretty(&envelope)?));
         if complete {
             let root = ctx.outdir.as_ref().unwrap();
             ctx.publish_to(

@@ -37,16 +37,38 @@ struct VersionGate {
 }
 
 pub(super) fn select(route: &Route) -> Option<&'static Adapter> {
+    if route.api_alias.is_some() {
+        return None;
+    }
     if route.is_antigravity() {
-        return (route.family == "gemini"
-            && route.api_alias.is_none()
-            && route.anthropic_provider.is_none())
-        .then_some(&AGY);
+        return (route.family == "gemini" && route.anthropic_provider.is_none()).then_some(&AGY);
     }
     if route.anthropic_provider.is_some() {
         return Some(&CLAUDE);
     }
     (route.id == "codex-cli").then_some(&CODEX)
+}
+
+/// The adapter replaces the read-only argv. Fingerprint its own client and
+/// effective model, without treating the wrapper or its file arguments as inputs.
+pub(crate) fn controlled_identity(
+    config: &Config,
+    route: &Route,
+    args: &Args,
+) -> Result<(Value, bool)> {
+    let adapter = select(route).context("no controlled implementation adapter")?;
+    let program = (adapter.program)(route);
+    let mut client = route.clone();
+    client.argv = vec![program.to_owned()];
+    if program == "codex" {
+        client.legacy_id = "codex".into();
+    }
+    if route.anthropic_provider.is_none()
+        && let Some(model) = route.explicit_model()
+    {
+        client.argv.push(format!("--model={model}"));
+    }
+    review::cli_identity(&client, config, args)
 }
 
 #[derive(Default)]
@@ -381,6 +403,7 @@ pub(super) fn controlled_route(route: &Route, codex: &Path, cwd: &Path, network:
 // shell redirections cannot be attributed from this stream, so snapshots remain warnings.
 fn codex_events(_: &Route, stdout: &str, cwd: &Path) -> Evidence {
     let mut result = Evidence::default();
+    let mut inside = Vec::new();
     let mut started = false;
     let mut finished = false;
     let mut malformed = false;
@@ -404,6 +427,9 @@ fn codex_events(_: &Route, stdout: &str, cwd: &Path) -> Evidence {
                             };
                             match runtime::normalize_path(&absolute) {
                                 Ok(path) if !path.starts_with(cwd) => result.outside.push(path),
+                                Ok(path) if event["item"]["status"] == "completed" => {
+                                    inside.push(path.strip_prefix(cwd).unwrap().to_path_buf());
+                                }
                                 Ok(_) => (),
                                 Err(_) => malformed = true,
                             }
@@ -424,6 +450,14 @@ fn codex_events(_: &Route, stdout: &str, cwd: &Path) -> Evidence {
     }
     if started && finished && !malformed {
         result.attribution = Attribution::Available;
+    }
+    if !inside.is_empty() || matches!(result.attribution, Attribution::Available) {
+        inside.sort();
+        inside.dedup();
+        result.details = Some(WriteEvidence {
+            inside,
+            ..Default::default()
+        });
     }
     result.outside.sort();
     result.outside.dedup();

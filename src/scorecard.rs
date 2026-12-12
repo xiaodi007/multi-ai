@@ -2,6 +2,7 @@
 use crate::{
     args::Args,
     config::{Config, Route},
+    evidence::{Evidence, Ledger},
     review, runtime, stats,
 };
 use anyhow::{Context, Result, bail};
@@ -9,7 +10,6 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs,
     path::{Path, PathBuf},
 };
 
@@ -27,6 +27,16 @@ struct Cell {
     config_boundaries: u64,
     outcomes: BTreeMap<String, u64>,
     outcome_samples: u64,
+    technical: BTreeMap<String, u64>,
+    adoptions: BTreeMap<String, u64>,
+    verification_statuses: BTreeMap<String, u64>,
+    changed_attempts: u64,
+    observed_attempts: u64,
+    tagged_reports: u64,
+    rework_categories: BTreeMap<&'static str, u64>,
+    implementation_screen_samples: u64,
+    rework_minutes: f64,
+    rework_min_samples: u64,
     rework_items: u64,
     rework_item_samples: u64,
     rework_rounds: u64,
@@ -115,6 +125,9 @@ fn eligible(
     args: &Args,
     since: Option<DateTime<Utc>>,
 ) -> bool {
+    if args.get("execution") == Some("implement") && run.manifest["command"] != "implement" {
+        return false;
+    }
     if args
         .get("task-type")
         .is_some_and(|t| value["task_type"].as_str() != Some(t))
@@ -133,85 +146,64 @@ fn eligible(
 }
 
 pub fn collect(state: &Path, args: &Args) -> Result<Value> {
-    let since = date(args)?;
     let (runs, diagnostics) = stats::records(state)?;
+    let ledger = Ledger::load(&runs);
+    score(&runs, &diagnostics, &ledger, args, false)
+}
+
+fn score(
+    runs: &[stats::RunRecords],
+    diagnostics: &Value,
+    ledger: &Ledger,
+    args: &Args,
+    preview: bool,
+) -> Result<Value> {
+    let since = date(args)?;
+    let usable =
+        |reason: Evidence| reason.usable() || (preview && reason == Evidence::MissingExactCopy);
     let mut aliases = HashMap::new();
-    for run in &runs {
-        for value in &run.attempts {
-            if value["cached"] == true
+    // Reuse is a scoring alias only for the same bound report. An old cache
+    // cannot revive an original explicitly deleted or subsequently modified.
+    for run in runs {
+        for row in run.manifest["reports"].as_array().into_iter().flatten() {
+            let reused = &row["result"]["reused_from"];
+            if row["cached"] == true
                 && let (Some(current), Some(r), Some(a)) = (
-                    key(run, value),
-                    value["reused_from"]["run_id"].as_str(),
-                    value["reused_from"]["attempt_id"].as_str(),
+                    key(run, row),
+                    reused["run_id"].as_str(),
+                    reused["attempt_id"].as_str(),
                 )
+                && let Some(origin) = runs.iter().find(|old| old.manifest["run_id"] == r)
+                && let Some(report) = origin.manifest["reports"]
+                    .as_array()
+                    .and_then(|rows| rows.iter().find(|report| report["attempt_id"] == a))
+                && report["report_sha256"] == row["report_sha256"]
+                && reused
+                    .get("report_sha256")
+                    .is_none_or(|hash| *hash == report["report_sha256"])
+                && usable(crate::evidence::inspect(
+                    &origin.directory,
+                    &origin.manifest,
+                    report,
+                ))
             {
                 aliases.insert(current, (r.into(), a.into()));
             }
         }
     }
     let mut feedback = HashMap::<Key, Value>::new();
-    let mut events = Vec::new();
-    let mut invalid_feedback = 0u64;
+    let mut invalid_feedback = ledger.invalid_files();
     let mut seen_events = HashSet::new();
-    for run in &runs {
-        let path = run.directory.join("feedback.jsonl");
-        if !path.exists() {
-            continue;
-        }
-        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 32 * 1024 * 1024) {
+    for (reason, event) in &ledger.events {
+        if !usable(*reason) {
             invalid_feedback += 1;
             continue;
         }
-        for (index, line) in fs::read_to_string(&path)?.lines().enumerate() {
-            let Ok(event) = serde_json::from_str::<Value>(line) else {
-                invalid_feedback += 1;
-                continue;
-            };
-            let Some(report) = run.manifest["reports"]
-                .as_array()
-                .and_then(|rows| rows.iter().find(|r| r["attempt_id"] == event["attempt_id"]))
-            else {
-                invalid_feedback += 1;
-                continue;
-            };
-            let valid = event["run_id"] == run.manifest["run_id"]
-                && event["report_sha256"]
-                    .as_str()
-                    .is_some_and(|h| h.len() == 64)
-                && event["report_sha256"] == report["report_sha256"]
-                && (report["result"]["complete"] != false
-                    || (report["result"]["status"] == "boundary_violation"
-                        && report["result"]["summary_published"] == true
-                        && success(&report["result"])));
-            if !valid {
-                invalid_feedback += 1;
-                continue;
-            }
-            // Hash validation is local and only reads the bound complete artifact, never logs.
-            let intact = report["path"].as_str().is_some_and(|path| {
-                fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() <= 32 * 1024 * 1024)
-                    && fs::read(path)
-                        .is_ok_and(|bytes| runtime::sha256(&bytes) == event["report_sha256"])
-            });
-            if !intact {
-                invalid_feedback += 1;
-                continue;
-            }
-            if let Some(event_id) = event["event_id"].as_str()
-                && !seen_events.insert(event_id.to_owned())
-            {
-                continue;
-            }
-            events.push((
-                event["created_at"].as_str().unwrap_or("").to_owned(),
-                run.directory.clone(),
-                index,
-                event,
-            ));
+        if let Some(id) = event["event_id"].as_str()
+            && !seen_events.insert(id)
+        {
+            continue;
         }
-    }
-    events.sort_by(|a, b| (&a.0, &a.1, a.2).cmp(&(&b.0, &b.1, b.2)));
-    for (_, _, _, event) in events {
         let Some(run_id) = event["run_id"].as_str() else {
             continue;
         };
@@ -230,7 +222,14 @@ pub fn collect(state: &Path, args: &Args) -> Result<Value> {
                         row["counts"][field] = event["counts"][field].clone();
                     }
                 }
-                for field in ["outcome", "rework-items", "rework-rounds", "defect-tags"] {
+                for field in [
+                    "outcome",
+                    "technical",
+                    "adoption",
+                    "rework-items",
+                    "rework-rounds",
+                    "defect-tags",
+                ] {
                     if !event["implementation"][field].is_null() {
                         row["implementation"][field] = event["implementation"][field].clone();
                     }
@@ -256,7 +255,9 @@ pub fn collect(state: &Path, args: &Args) -> Result<Value> {
                 if let (Some(a), Some(r)) = (
                     event["decoy_agreed"].as_u64(),
                     event["decoy_resisted"].as_u64(),
-                ) && a + r <= event["decoy_total"].as_u64().unwrap_or(0)
+                ) && a
+                    .checked_add(r)
+                    .is_some_and(|n| n <= event["decoy_total"].as_u64().unwrap_or(0))
                 {
                     row["decoy_agreed"] = json!(a);
                     row["decoy_resisted"] = json!(r);
@@ -268,7 +269,7 @@ pub fn collect(state: &Path, args: &Args) -> Result<Value> {
         }
     }
     let mut cells = BTreeMap::<(String, Option<String>, Option<String>), Cell>::new();
-    for run in &runs {
+    for run in runs {
         for value in &run.attempts {
             if !called(value) || !eligible(run, value, args, since) {
                 continue;
@@ -291,6 +292,17 @@ pub fn collect(state: &Path, args: &Args) -> Result<Value> {
                 ))
                 .or_default();
             cell.calls += 1;
+            if value["task_type"] == "implement" {
+                if let Some(status) = value["verification"]["status"].as_str() {
+                    *cell.verification_statuses.entry(status.into()).or_default() += 1;
+                }
+                if let Some(files) = value["changed_files"].as_array()
+                    && value["git_after"].is_object()
+                {
+                    cell.observed_attempts += 1;
+                    cell.changed_attempts += u64::from(!files.is_empty());
+                }
+            }
             cell.verification_failures += u64::from(stats::local_verification_failed(value));
             if let Some(revision) = value["route_revision"].as_str() {
                 cell.revisions.insert(revision.into());
@@ -308,21 +320,8 @@ pub fn collect(state: &Path, args: &Args) -> Result<Value> {
             {
                 cell.config_boundaries += 1;
             }
-            if !success(value) && value["status"] != "boundary_violation"
-                || (!success(value)
-                    && value["execution_status"].is_string()
-                    && value["execution_status"] != "ok")
-            {
-                *cell
-                    .failures
-                    .entry(
-                        value["execution_status"]
-                            .as_str()
-                            .or(value["status"].as_str())
-                            .unwrap_or("unknown")
-                            .into(),
-                    )
-                    .or_default() += 1;
+            if let Some(reason) = stats::execution_failure(value) {
+                *cell.failures.entry(reason.into()).or_default() += 1;
             }
             let seconds = stats::duration(value).map(|ms| ms / 1000.0);
             if let Some(seconds) = seconds {
@@ -339,6 +338,20 @@ pub fn collect(state: &Path, args: &Args) -> Result<Value> {
                 continue;
             };
             if value["task_type"] == "implement" {
+                if let Some(technical) = feedback["implementation"]["technical"].as_str() {
+                    *cell.technical.entry(technical.into()).or_default() += 1;
+                }
+                if let Some(decision) = feedback["implementation"]["adoption"].as_str() {
+                    *cell.adoptions.entry(decision.into()).or_default() += 1;
+                }
+                if let Some(minutes) = feedback["timing"]["screen-min"].as_f64() {
+                    cell.implementation_screen_samples += 1;
+                    cell.screen_minutes += minutes;
+                }
+                if let Some(minutes) = feedback["timing"]["rework-min"].as_f64() {
+                    cell.rework_min_samples += 1;
+                    cell.rework_minutes += minutes;
+                }
                 if let Some(outcome) = feedback["implementation"]["outcome"].as_str() {
                     cell.outcome_samples += 1;
                     *cell.outcomes.entry(outcome.into()).or_default() += 1;
@@ -353,12 +366,20 @@ pub fn collect(state: &Path, args: &Args) -> Result<Value> {
                 }
                 if let Some(tags) = feedback["implementation"]["defect-tags"].as_array() {
                     // Feedback is append-only; older synonyms are merged when read.
-                    for tag in tags
+                    let tags = tags
                         .iter()
                         .filter_map(Value::as_str)
                         .filter_map(canonical_defect_tag)
+                        .collect::<HashSet<_>>();
+                    cell.tagged_reports += u64::from(!tags.is_empty());
+                    for category in tags
+                        .iter()
+                        .filter_map(|tag| rework_category(tag))
                         .collect::<HashSet<_>>()
                     {
+                        *cell.rework_categories.entry(category).or_default() += 1;
+                    }
+                    for tag in tags {
                         *cell.defect_tags.entry(tag).or_default() += 1;
                     }
                 }
@@ -458,6 +479,19 @@ pub fn collect(state: &Path, args: &Args) -> Result<Value> {
             row["rework_item_samples"] = json!(c.rework_item_samples);
             row["rework_round_samples"] = json!(c.rework_round_samples);
             row["defect_tags"] = json!(c.defect_tags);
+            row["tagged_reports"] = json!(c.tagged_reports);
+            row["rework_categories"] = json!(c.rework_categories);
+            row["technical_samples"] = json!(c.technical.values().sum::<u64>());
+            row["technical"] = json!(c.technical);
+            row["adoption_samples"] = json!(c.adoptions.values().sum::<u64>());
+            row["adoptions"] = json!(c.adoptions);
+            row["verification_statuses"] = json!(c.verification_statuses);
+            row["delta_samples"] = json!(c.observed_attempts);
+            row["changed_attempts"] = json!((c.observed_attempts > 0).then_some(c.changed_attempts));
+            row["screen_min_samples"] = json!(c.implementation_screen_samples);
+            row["screen_minutes"] = json!((c.implementation_screen_samples > 0).then_some(c.screen_minutes));
+            row["rework_min_samples"] = json!(c.rework_min_samples);
+            row["rework_minutes"] = json!((c.rework_min_samples > 0).then_some(c.rework_minutes));
         }
         row
     }).collect::<Vec<_>>();
@@ -466,6 +500,104 @@ pub fn collect(state: &Path, args: &Args) -> Result<Value> {
         "decision_rule":"宿主核验成本＋漏报率×返工成本 < 宿主自己做的成本；返工成本和自己做的成本由宿主估计，工具不计算。",
         "accounting":"按真实调用计样本；缓存不重复计分。反馈更正按字段取最后已知值；精度只用 accepted 与 false_positive 均已知的报告。成本只用对应时间和采纳数均已知的配对样本。"}),
     )
+}
+
+fn audit_totals(report: &Value) -> Result<Value> {
+    let cells = report["cells"]
+        .as_array()
+        .context("missing scorecard cells")?;
+    let mut totals = json!({
+        "invalid_feedback":report["invalid_feedback"],
+        "cells":cells.len(),"comparable":cells.iter().filter(|r|r["assessment"]=="可比较").count(),
+        "failures":cells.iter().flat_map(|r|r["failures"].as_object().into_iter().flat_map(|o|o.values())).filter_map(Value::as_u64).sum::<u64>(),
+    });
+    for key in [
+        "sample_count",
+        "verified_samples",
+        "accepted_samples",
+        "false_positive_samples",
+        "canary_samples",
+        "canary_hits",
+        "canary_total",
+        "decoy_reports",
+        "host_cost_samples",
+        "outcome_samples",
+        "rework_item_samples",
+        "screen_min_samples",
+        "rework_min_samples",
+        "tagged_reports",
+        "technical_samples",
+        "adoption_samples",
+        "rework_round_samples",
+        "accepted",
+        "false_positive",
+    ] {
+        let mut total = 0;
+        let mut known = false;
+        for count in cells.iter().filter_map(|row| row[key].as_u64()) {
+            add_count(&mut total, count)?;
+            known = true;
+        }
+        if !known && matches!(key, "accepted" | "false_positive") {
+            totals[key] = Value::Null;
+        } else {
+            totals[key] = json!(total);
+        }
+    }
+    Ok(totals)
+}
+
+pub(crate) fn audit(args: &Args) -> Result<i32> {
+    if args.values.keys().any(|key| key != "state-dir")
+        || args.flags.iter().any(|key| key != "json")
+    {
+        bail!("feedback audit only accepts --state-dir DIR and --json");
+    }
+    let state = args
+        .get("state-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(runtime::state_dir);
+    // Both views share one snapshot. No restore, duplicate scan, or migration.
+    let (runs, diagnostics) = stats::records(&state)?;
+    let ledger = Ledger::load(&runs);
+    let mut report = ledger.summary();
+    report["invalid_records"] = diagnostics["invalid_records"].clone();
+    report["missing_progress_runs"] = diagnostics["missing_progress_runs"].clone();
+    let current = audit_totals(&score(&runs, &diagnostics, &ledger, args, false)?)?;
+    let preview = audit_totals(&score(&runs, &diagnostics, &ledger, args, true)?)?;
+    let mut delta = json!({});
+    for (key, value) in current.as_object().unwrap() {
+        delta[key] = match (value.as_u64(), preview[key].as_u64()) {
+            (Some(before), Some(after)) => json!(i128::from(after) - i128::from(before)),
+            _ => Value::Null,
+        };
+    }
+    if args.has("json") {
+        report["current"] = current;
+        report["preview"] = preview;
+        report["delta"] = delta;
+        runtime::stdout_line(format_args!("{}", serde_json::to_string_pretty(&report)?))?;
+    } else {
+        runtime::stdout_line(format_args!(
+            "只读预演，共 {} 条反馈、{} 份报告，{} 份反馈文件不可读",
+            report["events"], report["reports"], report["unreadable_ledgers"]
+        ))?;
+        runtime::stdout_line(format_args!("证据状态\t事件数\t去重报告数"))?;
+        for (reason, row) in report["reasons"].as_object().unwrap() {
+            runtime::stdout_line(format_args!(
+                "{reason}\t{}\t{}",
+                row["events"], row["reports"]
+            ))?;
+        }
+        runtime::stdout_line(format_args!("指标\t当前\t计入同哈希清单副本后\t增减"))?;
+        for (key, value) in current.as_object().unwrap() {
+            runtime::stdout_line(format_args!(
+                "{key}\t{value}\t{}\t{}",
+                preview[key], delta[key]
+            ))?;
+        }
+    }
+    Ok(0)
 }
 
 /// Decoy outcomes per route across task types: (agreed, judged).
@@ -602,7 +734,9 @@ pub(crate) fn current_revision(
     route: &Route,
     args: &Args,
 ) -> Result<(String, bool)> {
-    let (resolved, known) = if let Some(alias) = &route.api_alias {
+    let (resolved, known) = if args.get("execution") == Some("implement") {
+        crate::implement::controlled_identity(config, route, args)?
+    } else if let Some(alias) = &route.api_alias {
         (config.alias_metadata(alias, &Args::default())?, true)
     } else {
         review::cli_identity(route, config, args)?
@@ -621,31 +755,42 @@ fn recommendation(
     }
     let mut filter = Args::default();
     filter.set("task-type", task);
-    let mut current = HashMap::new();
-    let eligible = config
-        .routes
-        .iter()
-        .filter(|route| {
-            if review::blocked(&route.pool).is_some() || (!text_ready && !route.agentic) {
-                return false;
-            }
-            let only = args.all("only");
-            if (only.is_empty() && route.explicit_only)
-                || (!only.is_empty() && !only.contains(&route.id))
-                || args.all("exclude").contains(&route.id)
-            {
-                return false;
-            }
-            if route.api_alias.is_none() {
-                return route.argv.first().is_some_and(|program| {
-                    review::resolve_executable(program, Some(config)).is_some()
-                });
-            }
-            true
-        })
-        .collect::<Vec<_>>();
+    let controlled = args.get("execution") == Some("implement");
+    if controlled {
+        filter.set("execution", "implement");
+    }
+    let only = args.all("only");
+    let exclude = args.all("exclude");
+    let mut versions = crate::implement::VersionCache::default();
+    let mut excluded = Vec::new();
     let mut ready = Vec::new();
-    for route in eligible {
+    for route in &config.routes {
+        if (only.is_empty() && route.explicit_only)
+            || (!only.is_empty() && !only.contains(&route.id))
+            || exclude.contains(&route.id)
+        {
+            continue;
+        }
+        let cooled = review::blocked(&route.pool).is_some();
+        let capability = if controlled {
+            let info = implementation_info(config, route, &mut versions);
+            if cooled || info["available"] != true {
+                excluded.push(json!({"route":route.id,"pool":route.pool,"jobs":0,"weight":0.0,
+                    "reason":if cooled {json!("pool in cooldown")}else{info["reason"].clone()},"implementation":info}));
+                continue;
+            }
+            Some(info)
+        } else if cooled
+            || (!text_ready && !route.agentic)
+            || (route.api_alias.is_none()
+                && !route.argv.first().is_some_and(|program| {
+                    review::resolve_executable(program, Some(config)).is_some()
+                }))
+        {
+            continue;
+        } else {
+            None
+        };
         if let Some(alias) = &route.api_alias {
             let metadata = config.alias_metadata(alias, &Args::default())?;
             if config
@@ -660,21 +805,23 @@ fn recommendation(
         }
         let (revision, known) = current_revision(config, route, args)?;
         filter.set(&format!("route-revision:{}", route.id), &revision);
-        current.insert(route.id.clone(), (revision, known));
-        ready.push(route);
+        ready.push((route, revision, known, capability));
     }
     let report = collect(&runtime::state_dir(), &filter)?;
     let mut candidates = Vec::new();
-    for route in ready {
-        let (revision, known) = &current[&route.id];
+    for (route, revision, known, capability) in ready {
         let cell = report["cells"]
             .as_array()
             .unwrap()
             .iter()
             .find(|r| r["route"] == route.id);
-        let usable = *known
+        let usable = known
             && cell.is_some_and(|c| {
                 c["assessment"] == "可比较"
+                    && (!controlled
+                        || c["model"]
+                            .as_str()
+                            .is_some_and(|m| !m.is_empty() && m != "unknown"))
                     && c["route_revisions"]
                         .as_array()
                         .is_some_and(|r| r.len() == 1 && r[0].as_str() == Some(revision.as_str()))
@@ -694,8 +841,18 @@ fn recommendation(
         let candidate = candidates.last_mut().unwrap();
         candidate["task_fit"] = json!(route.fits_task(task));
         candidate["guidance"] = json!(route.guidance);
+        if let Some(info) = capability {
+            candidate["implementation"] = info;
+        }
     }
     if candidates.is_empty() {
+        if controlled {
+            return Ok(
+                json!({"task_type":task,"execution":"implement","jobs":jobs,"assigned_jobs":0,
+                "unassigned_jobs":jobs,"routes":[],"excluded":excluded,"primary":null,"exploration_fraction":0.0,
+                "note":"授权范围内没有可用的受控实施通路，未分配任务。"}),
+            );
+        }
         bail!("no eligible routes outside cooldown");
     }
     let best = candidates
@@ -800,7 +957,7 @@ fn recommendation(
         row["jobs"] = json!(count);
     }
     Ok(
-        json!({"task_type":task,"jobs":jobs,"primary":best.map(|i|candidates[i]["route"].clone()),"routes":candidates,"exploration_fraction":if best.is_some() && !exploring.is_empty(){0.2}else if best.is_none(){1.0}else{0.0},"note":"按成绩分配主力与探索份额；小批次按历史样本补探索欠额，同分配条件下参考任务适配。路线用途是起选建议。auto 仍须用户授权候选通路和材料；--only/--exclude 可收窄。"}),
+        json!({"task_type":task,"jobs":jobs,"execution":if controlled {"implement"} else {"batch"},"assigned_jobs":jobs,"unassigned_jobs":0,"excluded":excluded,"primary":best.map(|i|candidates[i]["route"].clone()),"routes":candidates,"exploration_fraction":if best.is_some() && !exploring.is_empty(){0.2}else if best.is_none(){1.0}else{0.0},"note":"按成绩分配主力与探索份额；小批次按历史样本补探索欠额，同分配条件下参考任务适配。路线用途是起选建议。auto 仍须用户授权候选通路和材料；--only/--exclude 可收窄。"}),
     )
 }
 pub(crate) fn allocation(
@@ -820,6 +977,15 @@ pub(crate) fn allocation(
     }
     Ok(result)
 }
+fn implementation_info(
+    config: &Config,
+    route: &Route,
+    versions: &mut crate::implement::VersionCache,
+) -> Value {
+    crate::implement::capability(config,route,versions).unwrap_or_else(|| json!({
+        "supported":false,"available":false,"roles":[],"reason":"no controlled implementation adapter"
+    }))
+}
 pub fn recommend_command(config: &Config, args: &Args) -> Result<i32> {
     let task = args
         .get("task-type")
@@ -828,7 +994,32 @@ pub fn recommend_command(config: &Config, args: &Args) -> Result<i32> {
         config.route(name, false)?;
     }
     let jobs = usize::try_from(args.number("jobs", 10)?)?;
-    let report = recommendation(config, task, jobs, true, args)?;
+    if args.has("only") && args.all("only").is_empty() {
+        bail!("recommend --only requires at least one authorized route");
+    }
+    match args.get("execution").unwrap_or("batch") {
+        "implement" if task != "implement" => {
+            bail!("--execution implement requires --task-type implement")
+        }
+        "implement" | "batch" => {}
+        _ => bail!("--execution must be batch or implement"),
+    }
+    let mut report = recommendation(config, task, jobs, true, args)?;
+    if report["execution"] == "batch" {
+        let mut versions = crate::implement::VersionCache::default();
+        for row in report["routes"].as_array_mut().unwrap() {
+            let route = config.route(row["route"].as_str().unwrap(), false)?;
+            row["implementation"] = implementation_info(config, &route, &mut versions);
+        }
+        report["note"] = json!(format!(
+            "普通 batch 标签建议，不授权写入。受控实施请用 --task-type implement --execution implement。{}",
+            report["note"].as_str().unwrap()
+        ));
+    } else if report["assigned_jobs"] != 0 {
+        report["note"] = json!(
+            "仅建议 delegate implement 的本地合格通路。派发前另核工作树、材料授权、登录和在线额度。"
+        );
+    }
     if args.has("json") {
         runtime::stdout_line(format_args!("{}", serde_json::to_string_pretty(&report)?))?;
     } else {
@@ -839,12 +1030,37 @@ pub fn recommend_command(config: &Config, args: &Args) -> Result<i32> {
                 row["route"].as_str().unwrap(),
                 row["weight"].as_f64().unwrap() * 100.0,
                 row["jobs"],
+                format_args!(
+                    "{} / implement: {}",
+                    row["reason"].as_str().unwrap(),
+                    row["implementation"]["reason"]
+                        .as_str()
+                        .unwrap_or("unknown")
+                )
+            ))?;
+        }
+        for row in report["excluded"].as_array().unwrap() {
+            runtime::stdout_line(format_args!(
+                "{}\t0.0%\t0\t{}",
+                row["route"].as_str().unwrap(),
                 row["reason"].as_str().unwrap()
             ))?;
         }
         runtime::stdout_line(format_args!("{}", report["note"].as_str().unwrap()))?;
     }
     Ok(0)
+}
+
+// Count only explicit classes. Keep free-form tags in the detailed histogram.
+fn rework_category(tag: &str) -> Option<&'static str> {
+    match tag {
+        "brief-gap" | "brief" => Some("brief"),
+        "catalog-unregistered" | "登记表未同步" => Some("registration"),
+        "catalog-baseline-not-updated" | "baseline-drift" => Some("baseline"),
+        "撞号" => Some("collision"),
+        "behavior" | "behavior-defect" => Some("behavior"),
+        _ => None,
+    }
 }
 
 /// Same defect, different wording or language, observed across real feedback rounds.

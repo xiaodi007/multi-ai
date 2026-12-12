@@ -24,7 +24,7 @@ use std::{
 
 mod adapters;
 use adapters::Adapter;
-pub(crate) use adapters::{AGY_VERSION, VersionCache, capability};
+pub(crate) use adapters::{AGY_VERSION, VersionCache, capability, controlled_identity};
 
 #[cfg(test)]
 use adapters::controlled_route;
@@ -497,11 +497,6 @@ impl Implementation {
 }
 
 pub async fn command(config: &Config, args: &Args) -> Result<i32> {
-    let mut defaults = args.clone();
-    if !defaults.has("task-type") {
-        defaults.set("task-type", "implement");
-    }
-    let args = &defaults;
     let run = Implementation::resolve(config, args)?;
     let verification = crate::hooks::Verification::from_args(args)?;
     crate::hooks::hook_timeout(args)?;
@@ -558,6 +553,10 @@ pub async fn command(config: &Config, args: &Args) -> Result<i32> {
         Ok(result) => result,
         Err(error) => json!({"status":"error","complete":false,"error":format!("{error:#}")}),
     };
+    // Preserve the pre-launch marker even when execute exits before invoking the adapter.
+    if result["model_calls"].is_null() {
+        result["model_calls"] = json!(attempt.model_calls());
+    }
     if result["status"] == "ok"
         && let Some(verification) = verification
     {
@@ -708,7 +707,7 @@ async fn execute(
     let adapter = run.adapter;
     let mut identity_args = args.clone();
     identity_args.set("cwd", cwd.to_string_lossy());
-    let (identity, model_identity_known) = review::cli_identity(route, &config, &identity_args)?;
+    let (identity, model_identity_known) = controlled_identity(&config, route, &identity_args)?;
     let route_revision = crate::scorecard::revision(route, &identity);
     attempt.update(
         json!({"route_revision":route_revision,"model_identity_known":model_identity_known}),
@@ -946,6 +945,12 @@ async fn execute(
                 .collect::<Vec<_>>();
             result["git_after"] = after.summary()?;
             result["changed_files"] = json!(changed);
+            if args.has("expect-changes") {
+                result["zero_delta_warning"] = json!(changed.is_empty());
+                if changed.is_empty() {
+                    eprintln!("[zero_delta] 预期有改动，但 Git 未观察到文件差量，请核对交付范围。");
+                }
+            }
             result["changed_preexisting_files"] = json!(changed_preexisting);
             result["git_head_changed"] = json!(before.head != after.head);
             if before.head != after.head {

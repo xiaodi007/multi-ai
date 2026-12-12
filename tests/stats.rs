@@ -201,6 +201,140 @@ fn deleted_progress_recovers_nested_failover_and_retry_attempts_once() {
     assert_eq!(row(&report, "backup")["median_ms"], 2500.0);
 }
 
+fn legacy_text(id: &str) -> Value {
+    let result = json!({"attempt_id":"a","run_id":id,"complete":true,"finishReason":"stop"});
+    json!({"run_id":id,"command":"text:glm","status":"complete","exitCode":0,
+        "current_status":{"status":"complete","complete":true,"result":result},
+        "reports":[{"attempt_id":"a","run_id":id,"result":result}]})
+}
+
+#[test]
+fn legacy_text_success_survives_progress_cleanup_without_rewriting_manifest() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path();
+    let mut m = legacy_text("one");
+    let progress = state.join("progress");
+    m["outputs"] = json!({"progress": progress});
+    let path = state.join("runs/one/manifest.json");
+    write_json(&path, &m);
+    let original = fs::read(&path).unwrap();
+    write_json(
+        &progress.join("a/metadata.json"),
+        &json!({"attempt_id":"a","status":"complete","complete":true}),
+    );
+    for _ in 0..2 {
+        let stats = stats(state);
+        let r = row(&stats, "text:glm");
+        assert_eq!(r["calls"], 1);
+        assert_eq!(r["successful"], 1);
+        assert_eq!(r["failures"], json!({}));
+        assert!(r["median_ms"].is_null());
+        let score = multi_ai::scorecard::collect(state, &Default::default()).unwrap();
+        assert_eq!(score["cells"][0]["failures"], r["failures"]);
+        assert!(score["cells"][0]["host_screen_minutes_per_accepted"].is_null());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        if progress.exists() {
+            fs::remove_dir_all(&progress).unwrap();
+        }
+    }
+}
+
+#[test]
+fn text_failure_survives_conflicting_success_for_same_attempt() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path();
+    for (id, failed) in [("first", "reports"), ("last", "status"), ("outer", "outer")] {
+        let mut m = legacy_text(id);
+        if failed == "outer" {
+            m["reports"][0]["status"] = json!("timeout");
+        }
+        m["reports"][0]["result"]["status"] = json!(if failed == "reports" {
+            "timeout"
+        } else {
+            "complete"
+        });
+        m["current_status"]["result"]["status"] = json!(if failed == "status" {
+            "timeout"
+        } else {
+            "complete"
+        });
+        m["outputs"]["progress"] = json!(state.join("progress").join(id));
+        write_json(&state.join("runs").join(id).join("manifest.json"), &m);
+        write_json(
+            &state.join("progress").join(id).join("a/metadata.json"),
+            &json!({"attempt_id":"a","complete":true,"status":"complete"}),
+        );
+    }
+    for _ in 0..2 {
+        let stats = stats(state);
+        let r = row(&stats, "text:glm");
+        assert_eq!(r["calls"], 3);
+        assert_eq!(r["successful"], 0);
+        assert_eq!(r["failures"], json!({"timeout":3}));
+        let score = multi_ai::scorecard::collect(state, &Default::default()).unwrap();
+        assert_eq!(score["cells"][0]["failures"], r["failures"]);
+        if state.join("progress").exists() {
+            fs::remove_dir_all(state.join("progress")).unwrap();
+        }
+    }
+}
+
+#[test]
+fn legacy_text_needs_unambiguous_completion_and_never_promotes_failures() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path();
+    for (i, (pointer, value)) in [
+        ("/status", json!("error")),
+        ("/exitCode", json!(1)),
+        ("/exitCode", Value::Null),
+        ("/current_status/complete", json!(false)),
+        ("/current_status/status", json!("cancelled")),
+        ("/current_status/result/finishReason", json!("length")),
+        ("/current_status/result/complete", json!(false)),
+        ("/reports/0/result/complete", json!(false)),
+        ("/reports/0/result/run_id", json!("other")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("blocked{i}");
+        let mut m = legacy_text(&id);
+        *m.pointer_mut(pointer).unwrap() = value;
+        write_json(&state.join("runs").join(id).join("manifest.json"), &m);
+    }
+    for (id, extra) in [
+        ("error", json!({"error":"bad"})),
+        ("partial", json!({"partial":true})),
+        ("no_id_match", json!({"attemptId":"other"})),
+        ("timeout", json!({"status":"timeout"})),
+        ("cancelled", json!({"status":"cancelled"})),
+        ("running", json!({"status":"running"})),
+        ("cached", json!({"cached":true})),
+        (
+            "fallback",
+            json!({"attempts":[{"attempt_id":"first","status":"quota"}]}),
+        ),
+    ] {
+        let mut m = legacy_text(id);
+        m["current_status"]["result"]
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        write_json(&state.join("runs").join(id).join("manifest.json"), &m);
+    }
+    let stats = stats(state);
+    let r = row(&stats, "text:glm");
+    assert_eq!(r["successful"], 0);
+    assert_eq!(r["in_progress"], 1);
+    assert_eq!(r["cached"], 1);
+    assert_eq!(
+        r["failures"],
+        json!({"unknown":13,"quota":1,"timeout":1,"cancelled":1})
+    );
+    let score = multi_ai::scorecard::collect(state, &Default::default()).unwrap();
+    assert_eq!(score["cells"][0]["failures"], r["failures"]);
+}
+
 #[test]
 fn unknown_metrics_stay_null_and_text_aliases_are_historical() {
     let temp = tempfile::tempdir().unwrap();
@@ -220,6 +354,28 @@ fn unknown_metrics_stay_null_and_text_aliases_are_historical() {
     assert_eq!(actual["input_bytes_samples"], 0);
     assert_eq!(actual["output_bytes_samples"], 0);
     assert_eq!(actual["failures"]["truncated"], 1);
+}
+
+#[test]
+fn policy_and_host_verification_do_not_mask_execution_failures() {
+    let temp = tempfile::tempdir().unwrap();
+    run_record(
+        temp.path(),
+        "one",
+        "implement",
+        &[
+            json!({"attempt_id":"timeout","route":"fake","task_type":"implement","status":"boundary_violation","execution_status":"timeout","response":{"complete":false},"attributed_boundary_count":1}),
+            json!({"attempt_id":"verified","route":"fake","task_type":"implement","status":"verification_failed","execution_status":"ok","response":{"complete":true,"exitCode":0},"verification":{"status":"failed"}}),
+        ],
+    );
+    let report = stats(temp.path());
+    let r = row(&report, "fake");
+    let score = multi_ai::scorecard::collect(temp.path(), &Default::default()).unwrap();
+    for value in [r, &score["cells"][0]] {
+        assert_eq!(value["failures"], json!({"timeout":1}));
+        assert_eq!(value["verification_failure_count"], 1);
+        assert_eq!(value["attributed_boundary_count"], 1);
+    }
 }
 
 #[test]

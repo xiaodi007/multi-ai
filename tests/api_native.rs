@@ -505,6 +505,85 @@ async fn cli(
 fn args(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
+
+fn check_text_stats_after_cleanup(root: &tempfile::TempDir, calls: u64, ok: u64, cached: u64) {
+    let state = root.path().join("state");
+    let before = multi_ai::stats::collect(&state).unwrap();
+    for run in std::fs::read_dir(state.join("runs")).unwrap() {
+        let m: Value = serde_json::from_slice(
+            &std::fs::read(run.unwrap().path().join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        for report in m["reports"].as_array().unwrap() {
+            assert_eq!(report["result"]["status"], "complete");
+        }
+        std::fs::remove_dir_all(m["outputs"]["progress"].as_str().unwrap()).unwrap();
+    }
+    let after = multi_ai::stats::collect(&state).unwrap();
+    let project = |s: &Value| {
+        s["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["calls"] != 0 || r["cached"] != 0)
+            .map(|r| {
+                json!([
+                    r["route"],
+                    r["calls"],
+                    r["successful"],
+                    r["failures"],
+                    r["cached"]
+                ])
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(project(&before), project(&after));
+    let rows = after["routes"].as_array().unwrap();
+    let sum = |field: &str| rows.iter().map(|r| r[field].as_u64().unwrap()).sum::<u64>();
+    assert_eq!(sum("calls"), calls);
+    assert_eq!(sum("successful"), ok);
+    assert_eq!(sum("cached"), cached);
+    assert_eq!(
+        rows.iter()
+            .map(|r| r["failures"]["truncated"].as_u64().unwrap_or(0))
+            .sum::<u64>(),
+        calls - ok
+    );
+}
+
+#[tokio::test]
+async fn local_text_rejections_do_not_count_as_calls_after_cleanup() {
+    for task in ["roundtable", "nonexistent"] {
+        let root = tempfile::tempdir().unwrap();
+        let output = tokio::process::Command::new(binary(root.path()))
+            .env_clear()
+            .env("HOME", root.path())
+            .env("MULTI_AI_CONFIG_DIR", root.path().join("config"))
+            .env("MULTI_AI_STATE_DIR", root.path().join("state"))
+            .current_dir(root.path())
+            .args(["text", "run", "--task", task, "--out", "test.md"])
+            .output()
+            .await
+            .unwrap();
+        assert!(!output.status.success());
+        let status: Value = serde_json::from_slice(
+            &std::fs::read(root.path().join("test.md.status.json")).unwrap(),
+        )
+        .unwrap();
+        if task == "roundtable" {
+            let seats = status["results"].as_array().unwrap();
+            assert_eq!(seats.len(), 3);
+            assert!(seats.iter().all(|row| row["model_calls"] == 0));
+        } else {
+            assert!(status["error"].as_str().unwrap().contains("Unknown task"));
+        }
+        check_text_stats_after_cleanup(&root, 0, 0, 0);
+        let score =
+            multi_ai::scorecard::collect(&root.path().join("state"), &Default::default()).unwrap();
+        assert_eq!(score["cells"], json!([]));
+    }
+}
+
 #[tokio::test]
 async fn aliases_material_json_units_and_failure_preserve_previous_output() {
     let truncated = Arc::new(AtomicUsize::new(0));
@@ -576,6 +655,7 @@ async fn aliases_material_json_units_and_failure_preserve_previous_output() {
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("truncated"));
     assert_eq!(std::fs::read_to_string(out).unwrap(), original);
+    check_text_stats_after_cleanup(&root, 2, 1, 0);
 }
 #[tokio::test]
 async fn explicit_no_stream_images_stdin_empty_input_and_dead_aliases() {
@@ -680,6 +760,7 @@ async fn roundtable_partial_seat_preserves_previous_complete_report_and_domains_
     );
     assert!(std::path::PathBuf::from(format!("{}.partial", out.display())).exists());
     assert_eq!(f.requests.load(Ordering::SeqCst), 3);
+    check_text_stats_after_cleanup(&root, 3, 2, 0);
     let good = cli(
         &f,
         &root,
@@ -845,6 +926,7 @@ async fn roundtable_resume_has_zero_calls_and_each_report_preserves_original_ide
         assert_eq!(row["model_calls"], 0);
         assert!(row["result"]["reused_from"]["attempt_id"].is_string());
     }
+    check_text_stats_after_cleanup(&root, 3, 3, 3);
 }
 #[tokio::test]
 async fn stdin_repeatable_and_project_env_model_resolution_match_alias_display() {

@@ -51,6 +51,8 @@ fn schema_inference_and_explicit_task_type() {
         (vec!["delegate", "extract"], Value::Null),
         (vec!["batch"], Value::Null),
         (vec!["review"], json!("review")),
+        (vec!["dispatch", "--kind", "verify"], json!("verify")),
+        (vec!["review", "--kind", "explore"], json!("explore")),
         (vec!["run"], Value::Null),
         (vec!["verify"], json!("verify")),
     ] {

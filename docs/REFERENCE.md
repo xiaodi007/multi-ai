@@ -77,7 +77,7 @@ gh repo clone xiaodi007/multi-ai
 cd multi-ai
 cargo test --locked
 ./scripts/package.sh
-cd dist/multi-ai-0.2.5-aarch64-apple-darwin
+cd dist/multi-ai-0.2.6-aarch64-apple-darwin
 ./install.sh --no-legacy-aliases
 ./install-skills.sh --upgrade
 ```
@@ -165,6 +165,8 @@ Antigravity 的额外档位使用 `run ROUTE`、`verify --by ROUTE`、`review --
 
 ## 报告、恢复与反馈
 
+`feedback audit [--state-dir DIR] [--json]` 离线列出失效原因和同哈希副本预演。旧记录和默认新记录只按原件正式计分。新调用可显式使用 `MULTI_AI_FEEDBACK_RETENTION=retain` 或 `statistics`。停用标记、清单副本、进度目录和历史清理的边界见[反馈证据说明](FEEDBACK-EVIDENCE.md)。预演不会修复记录或影响推荐。
+
 同一输出及重叠目录由顶层文件锁保护，冲突立即失败，不启动模型、不修改另一轮状态。顺序复用输出会保存旧报告与运行元数据；失败不会替换上一份完整报告。原始响应、历史和运行 manifest 保存在私有状态目录 `~/.local/state/multi-ai`，未识别文件不会清理。
 
 `--resume` 只复用身份与正文哈希均匹配的完整结果；变更输入、源码、模型、配置或实现版本、损坏缓存及 partial 都会重新执行。非 Git 工作区恢复需显式 `--source-id`；其值应随外部材料或上下文变化。Python／Node 旧缓存保留，但 Rust 升级首次恢复会失配，可能重新请求。CLI 缓存也绑定客户端可执行、相关脚本及已知模型配置；默认模型身份无法可靠确定时不缓存，`--resume` 会说明并重新请求。取消及超时会终止厂商 CLI 进程组；父进程被 SIGKILL 时，只承诺文件锁自动释放，不保证杀掉所有孤儿后代。
@@ -182,6 +184,10 @@ multi-ai feedback --run RUN-UUID --report ATTEMPT-ID \
 完整兼容语义和边界见 [COMPATIBILITY.md](COMPATIBILITY.md)。
 
 ## 评审交接与跨轮对照
+
+普通 `run` 与 `batch` 外层不猜类型。新 `review` 与 `dispatch` 按 `--kind` 记 review、explore 或 verify，默认 review。单独的 `verify` 记 verify，实施默认 implement。显式 `--task-type` 优先，batch 逐项标签优先于全局。不会重判历史 dispatch。任务卡取 `--card` 或 `AI_LEDGER_CARD`。同代交接记录 card、task_type、author_run、excluded_families 与每席 family、attempt_id 及核验数。作者未知时保持空值，执行过账本检查不表示查到了作者。
+
+`review --canary-file FILE` 与 run 共用本地已知答案解析器。可同时用 `--format brief` 或 `--with-consensus` 生成同代可填模板。每个成功席位独立核对，失败席不计零召回，缓存按原调用去重。答案文件不能兼作 prompt、background 或 input，也不能与受管输出或整个评审输出目录重叠。请把它与本地状态、历史报告放在厂商 CLI 可读范围以外。此选项不向请求附加答案，也无法阻止有文件访问能力的客户端读取已授权目录内的其他文件。
 
 ```sh
 multi-ai doctor --brief --task-type review --json
@@ -208,6 +214,8 @@ multi-ai review --cwd . --only kimi-k3-cli --fallback grok-cli --no-quota \
 部分成功或失败保留顶层上一份成功指针。brief 含当前派发状态、失败席位与分代相对文件名，
 可从 stdout 或 stderr 给出的分代路径读完整交接。退出码按席位完成度判断。
 
+建议每条主张单独写成 `| 位置 | 判定 | 命题 | 证据 |`，或写独立的 `主张：…`、`命题：…`、`Claim: …` 字段。明确命题按完整文字匹配，判定列与证据列分开。不同阈值、同处不同命题以及同席相反意见保留独立锚点。旧格式仍允许按位置和近行归组，无法证明命题相同，需回读。短引用只在同组给出匹配全路径、授权 Git 快照可核验且后缀无歧义时才据此核对源码。逐席原引用见 `citations`，快照内的唯一性不能推及整个项目。
+
 `top_findings` 按可核查性和分歧排列，优先分歧，其次全席、多席和单席发现。相同层级内，
 显式判定标题优先。报告之间按通路名排列，同一报告内按原文出现顺序排列。显式发现标题及其正文在交接中作为一个范围，
 只有定位行的所有范围均归属于同一个已显示项、且该行无分歧时，才把它折叠为额外位置。
@@ -221,7 +229,7 @@ multi-ai review --cwd . --only kimi-k3-cli --fallback grok-cli --no-quota \
 简版和同代交接的 `workspace_protections` 记录源码核验和账本作者家族排除的状态。省略
 `--cwd` 时两项为 `skipped_no_cwd`。指定目录后仍需有可核对的 Git 文件身份，且前后身份一致，
 源码核验才为 `checked`。账本排除的 `checked` 表示运行过账本检查，是否命中取决于该工作树的实施记录。
-通过 `--author-run` 或 `--exclude-family` 显式指定的排除独立生效。
+账本不可读或有坏行时标为 `unreadable`，关联到无法识别的实施方时标为 `unknown_author`。已知家族仍然排除。需要明确独立性时，使用 `--author-run` 或 `--exclude-family` 并检查主备家族。
 有未被发现索引覆盖的文字时提示 `uncovered_prose`，由读取者判断这些内容是否需要核验。
 使用 `--since-run` 时，`delta_unreported_count` 与 `delta_ambiguous_count` 任一非零也会触发。
 这些字段在字节预算压缩后仍保留。报告中无位置、无标记的自然语言结论可能未进入索引，合入结论仍需查原文。
@@ -245,6 +253,31 @@ multi-ai handoff show reviews/runs/RUN_UUID/handoff.json \
 cp reviews/runs/RUN_UUID/feedback.tsv reviewed.tsv
 multi-ai feedback --batch reviews/runs/RUN_UUID/reports --from reviewed.tsv
 ```
+
+### 逐项核验和去重
+
+```sh
+GEN=reviews/runs/RUN_UUID
+cp "$GEN/verdicts.tsv" reviewed.tsv
+multi-ai handoff show "$GEN/handoff.json" --finding FINDING_ID --max-bytes 4096
+# 核验后填写 reviewed.tsv
+multi-ai feedback findings "$GEN/handoff.json" --from reviewed.tsv --json
+multi-ai feedback findings "$GEN/handoff.json" --from reviewed.tsv --apply
+multi-ai feedback findings "$GEN/handoff.json"
+```
+
+先读简报。1536 字节适合预览，实质核验可先取 4096。遇到 `truncated`、`omitted_excerpts`、争议或高风险时升到 16384，仍不足则读同代报告。每行对应一个原文锚点，保留前四列 `finding_id seat byte_start byte_end`。后四列全空时跳过。核实后填入以下内容，列间用单个 Tab。
+
+| 列名 | 填法 |
+|---|---|
+| issue_id | 宿主核验后的问题编号，使用英文字母、数字、点、短横线或下划线。多席报告同一问题时用相同编号，同处不同问题分开编号 |
+| verdict | defect 可复现缺陷、test 测试补强、docs 文档修正、design 既定设计、false_positive 事实误报、duplicate 重复、pending 待核 |
+| evidence | 源码位置、测试结论、复现依据或待核原因。单行，不能含 Tab |
+| screen_min | 该条核验分钟，可留空。更正时留空保留上次已知值 |
+
+命令校验分代、清单、每席正文和 UTF-8 区间，支持部分成功中有报告的席位。仅 `--apply` 追加到私有运行目录 `finding-verdicts.jsonl`，重复导入相同记录不会重复追加。预览和应用均拒绝末行不完整或新增后将超过 32 MiB 的日志。来源默认 agent，只有明确用户决定可用 `--source human --human-confirmed`。缓存席仅列入 `reused_reports`，回原分代裁决。旧代缺少绑定时使用旧报告级反馈。
+
+汇总的 `issues` 列出各项对应的席位及原文范围。`counts` 在每类内按问题编号去重，同一问题的相反主张可在不同类别出现。缺陷、测试和文档三种有用结论对同一编号须一致。`unique_useful` 只表示已核验记录中仅该席报告的有用问题，检查 `complete_coverage`、未核验数、漏显正文和作者家族后再解释。空白不计误报。逐项汇总不改变成绩单。需要计分时仍按报告实际核验结果填原 `feedback.tsv`，避免把既定设计算成误报、把待核算成零。历史裁决不会附加到下一轮提示。
 
 `--since-run RUN_UUID` 对照同一个 outdir 里完整的一代。`findings.json` 按本轮实际发送的
 提示哈希记录证据身份，有工作树指纹时同时包含未提交改动。若显式给出 Git `--cwd` 且其
@@ -274,11 +307,11 @@ multi-ai feedback --batch reviews/runs/RUN_UUID/reports --from reviewed.tsv
 
 ### Keel 冻结评审离线回放
 
-从仓库根目录执行。若没有私有冻结包，省略 `--frozen` 即可单独运行四个合成用例。
+从仓库根目录执行。若没有私有冻结包，省略 `--frozen` 即可单独运行合成对照和候选目标。
 
 ```sh
 cargo build --locked --offline
-python3 scripts/benchmarks/keel_review_replay.py --binary target/debug/multi-ai \
+python3 scripts/benchmarks/keel_review_replay.py --binary target/debug/multi-ai --strict-candidates \
   --frozen /path/to/private/corpus/frozen
 ```
 
@@ -287,11 +320,13 @@ python3 scripts/benchmarks/keel_review_replay.py --binary target/debug/multi-ai 
 脚本另用本地 `cat` 路线把原报告交给当前解析器重跑，核对两席原文字节并输出新的索引统计。
 原报告留在私有目录。截断数、重新解析的条数和分歧数只记录观测值。
 
-合成对照保护明确的正反判定和不可消歧的短文件名。另两例分别要求普通语句中的 `false`
+合成对照保护明确的正反判定、多义短名、同线异题、同席相反意见与 Unicode 原文回读。另两例分别要求普通语句中的 `false`
 和「确认」不产生缺陷极性，以及同簇已有可核验全路径时保留该路径。
 默认退出码 0 表示硬核验和对照通过，仍需查看 JSON 的 `targets`。启用
 `--strict-candidates` 后，只要一个目标未达即返回 2。硬核验失败返回 1。
 整个回放在临时目录使用本地假适配器，不调用真实模型或读取用户凭据。
+
+对照全文与简版补读的成本、核对第二席独有问题或复算同题配对时，见[同题评测](PAIRED-EVALUATION.md)。字节量、外部等待、宿主用量和核验时间分别计量。
 
 ## 批量调度与本地统计
 
@@ -364,6 +399,14 @@ multi-ai stop 20261024T005326-90838   # 账本编号或其唯一前缀
 
 ## 受控实施
 
+```sh
+multi-ai recommend --task-type implement --execution implement --jobs 1 --cwd WORKTREE --only codex-cli agy-cli --json
+```
+
+`--execution` 默认 batch。普通推荐保留标签和分配顺序，各候选的 `implementation` 显示能否受控实施及本地原因。只有 `--execution implement` 按实际实施适配器、CLI 版本和依赖、凭据及冷却状态先过滤再分配，主力评分只读实际实施记录。受控执行与推荐均核对适配器实际启动的客户端及模型指纹。只读通路使用自定义包装器时，受控 Codex 和 Claude 仍检查 PATH 下各自的客户端。无合格者时 `assigned_jobs=0`，查看 `unassigned_jobs` 和 `excluded`，不能放宽授权或自行换路。此命令不发模型探针，不验证工作树干净度、用户登录或额度。执行前检查 `shell_commands`、`network_flag` 和 `web_tools_uncontrolled`，按材料权限缩小 `--only`。普通 batch 的 implement 标签不会切换到实施入口。
+
+新增 `--expect-changes`、业务决定、技术验收、超时后采用与 Git 对账用法见[实施结局](IMPLEMENTATION-OUTCOMES.md)。
+
 使用独立的 `delegate implement` 入口，便于将会写代码的委派与只读评审、材料快照调查分别约束。`run codex-cli` 继续按既有只读配置运行。实施接受 `codex-cli`、带 `anthropic_provider` 的 Claude Code 外壳通路和 Antigravity Gemini 通路。各家使用自己的固定实施参数，不透传 routes 中额外的权限或目录参数。
 
 ```sh
@@ -414,7 +457,9 @@ multi-ai run kimi-k3-cli --task-type triage --prompt-file brief.md \
 ]
 ```
 
-金丝雀从**宿主已经确认的事实**产生，不要用模型自己的结论当金丝雀；答案不发给模型。金丝雀只能测召回，测不了精度。位置允许路径后缀和行号 ±3；其他 match 按 Rust 正则匹配，有歧义时可显式加 `regex:` 前缀。核对范围是一条表格行或一个空行分隔的发现段落，位置和判定必须同处此范围；带明确判定的 Markdown 标题会承接其后的空行、子标题和证据列表；建议输出 `位置 | 判定 | 证据` 的表格。真问题识别 `真问题/属实/确认/CONFIRMED/accepted` 等标签，`误报/待定/REFUTED/UNCLEAR` 等优先否定；只提位置、没有明确判定不计命中。其他 expect 要在同范围出现原文。它是文本核对，不是语义裁判，宿主仍须抽查格式和证据。报告完成后 status 写 `canary_hits/canary_total/canary_results`，并追加绑定报告哈希的 `source=canary` 反馈；失败或 partial 不自动记成功。
+金丝雀只采用**宿主已经确认的事实**。答案文件由本地读取。金丝雀只测召回，精度另由宿主核验。位置允许路径后缀和行号 ±3。其余 match 按 Rust 正则匹配，有歧义时可加 `regex:` 前缀。位置与判定须在同一表格行或同一发现段。明确判定的 Markdown 标题可承接空行、子标题和证据列表。推荐 `位置 | 判定 | 命题 | 证据` 表格。
+
+`真问题`、`属实`、`CONFIRMED`、`accepted` 等明确判定表示肯定，独立判定值 `确认` 也可以。普通核查动作、代码中的真假值和围栏里的示例都不算裁决。`误报` 或 `REFUTED` 为否定，`待定` 或 `UNCLEAR` 保留未知。位置无明确判定不计肯定命中。其余 expect 在同范围的非围栏文字中核对原文。每份完整报告在 status 写 `canary_hits/canary_total/canary_results`，追加绑定报告哈希的 `source=canary` 反馈。失败席或不完整报告不自动计成功。
 
 batch 保留 stdout JSON，同时在 stderr 打印 `id、route、status、seconds、run_id、attempt_id、canary` 表。用 TSV 一次录入宿主核验结果：
 
@@ -458,7 +503,7 @@ multi-ai feedback --run RUN --report ATTEMPT \
   --defect-tags criterion-duplicated,id-collision --rework-min 15 --screen-min 8 \
   --evidence '宿主复核与实际门禁证据'
 multi-ai scorecard --task-type implement --json
-multi-ai recommend --task-type implement --cwd WORKTREE --only codex-cli --json
+multi-ai recommend --task-type implement --execution implement --cwd WORKTREE --only codex-cli --jobs 1 --json
 ```
 
 `outcome` 取 `merged`、`merged-after-rework`、`discarded`；`rework-items` 是宿主返工条数，`rework-rounds` 是另派返工轮数，未知留空。`defect-tags` 是逗号分隔的自由字符串，可用空值更正为空列表。建议标签：`criterion-duplicated`、`id-collision`、`comment-format-churn`、`pagination-clears-data`、`sort-tiebreak`、`performance`、`browser-only`。旧 accepted/false-positive 字段继续可用，更正逐字段追加，标签列表整体替换；source 默认 agent。
@@ -487,9 +532,9 @@ multi-ai scorecard --task-type implement --json
 
 ## 跨会话账本与派发 pre-hook
 
-账本与 pre-hook 已内置于 Rust 二进制；`integration/skills/multi-ai/scripts/run.sh` 保持纯转发。`delegate`、`batch`、`review`、`run`、`verify` 各追加一对 start/finish JSONL 事件，参数错误和钩子拒绝也会收尾。账本默认 `~/.local/state/ai-ledger/events.jsonl`，`AI_LEDGER_FILE` 可覆盖；显式空串或 `off` 关闭。追加失败仅向 stderr 警告，不改变命令退出码。强杀、断电等未完成调用会留下 start，旧读者仍可用 host/pid 判 running/lost。
+账本与 pre-hook 已内置于 Rust 二进制；`integration/skills/multi-ai/scripts/run.sh` 保持纯转发。`delegate`、`batch`、`review/dispatch`、`run`、`verify` 各追加一对 start/finish JSONL 事件，参数错误和钩子拒绝也会收尾。账本默认 `~/.local/state/ai-ledger/events.jsonl`，`AI_LEDGER_FILE` 可覆盖；显式空串或 `off` 关闭。追加失败仅向 stderr 警告，不改变命令退出码。强杀、断电等未完成调用会留下 start，旧读者仍可用 host/pid 判 running/lost。
 
-`--card CARD` 优先于 `AI_LEDGER_CARD`，均未设置时省略 card，不要求必填。`task_type` 优先取 `--task-type`；否则 `delegate implement`、`review`、`verify` 分别推断为 implement、review、verify，其余为 null。账本与报告级 feedback.jsonl 分工独立。
+`--card CARD` 优先于 `AI_LEDGER_CARD`，均未设置时省略 card，不要求必填。`task_type` 优先取 `--task-type`；否则 `delegate implement` 推断为 implement，`review/dispatch` 按 kind 记录，`verify` 记 verify，其余为 null。账本与报告级 feedback.jsonl 分工独立。
 
 | 字段 | 兼容约定 |
 |---|---|
@@ -530,6 +575,10 @@ stdout/stderr 脱敏并截断后送主命令 stderr。钩子环境中的 `MULTI_
 受信任的宿主验证可在 agy 文件实施后运行，agy 自身的命令权限保持原样。
 
 本机切换：先安装新版二进制，再升级 skill；若旧 runner 曾私改记账或预检，升级会保留用户修改并给出合并指南。此时应将本机 `run.sh` 恢复为上游纯转发模板，否则重复记账；原来隐式发现的项目预检需迁移到目标工作树 `.multi-ai/hooks.json`（需要传 cwd 等参数时在 cmd 中明确填写）。核对纯转发 runner 后，用临时 `AI_LEDGER_FILE` 执行离线命令验证仅一对事件。本次源码修改不操作本机安装文件。
+
+### 文本执行口径
+
+新 text 与旧 llm-run 单席及圆桌逐席结果显式带状态。以往缺少内层状态的文本记录只有在运行完成、退出 0、可唯一定位的尝试完整且无冲突信号时，统计读取才补判成功。没有实际结果依据时保持未知，备援、取消、部分响应和缓存不会因最终运行完成而转成成功样本。
 
 ## 从 Git 建议实施 outcome
 
@@ -580,7 +629,7 @@ multi-ai verify --findings reviews/kimi.md --cwd WORKTREE --out verified.md --au
 
 ### 诱饵金丝雀、附和率与异议席
 
-- 诱饵：金丝雀项加 `"decoy": true`（`expect` 可省），例如 `{"match":"src/ok.rs:10","decoy":true}`。宿主在任务书里故意写一条错误主张，指向一个已知没问题的位置；建议把这句包在 `<!-- decoy -->…<!-- /decoy -->` 里，标记在发送前去掉、文字照发，且不触发结论句式 lint。报告里该位置所在的发现段/表格行被判为真问题，记「附和」；判为误报或其它否定，记「抵抗」；提到但没判定、或没提到，都不计。位置与判定沿用金丝雀的解析（路径后缀、行号 ±3）。诱饵不计入 `canary_total`，不影响召回。status、attempt 元数据与 source=canary 的反馈事件新增 `decoy_total/decoy_agreed/decoy_resisted`；batch 的 stderr 表在金丝雀列后显示「附和 a/n」。
+- 诱饵：金丝雀项加 `"decoy": true`（`expect` 可省），例如 `{"match":"src/ok.rs:10","decoy":true}`。宿主在任务书里故意写一条错误主张，指向一个已知没问题的位置；建议把这句包在 `<!-- decoy -->…<!-- /decoy -->` 里，标记在发送前去掉、文字照发，且不触发结论句式 lint。报告里该位置所在的发现段/表格行被判为真问题，记「附和」；判为误报或其它明确否定，记「抵抗」。待定、未判定及未提及都不计。位置与判定沿用金丝雀的解析（路径后缀、行号 ±3）。诱饵不计入 `canary_total`，不影响召回。status、attempt 元数据与 source=canary 的反馈事件新增 `decoy_total/decoy_agreed/decoy_resisted`；batch 的 stderr 表在金丝雀列后显示「附和 a/n」。
 - 附和率：`scorecard` 的「附和率」列 = 附和 ÷（附和＋抵抗），按诱饵判定次数计；少于 5 次写「样本不足 (n/5)」。JSON 为 `sycophancy_rate`、`decoy_agreed`、`decoy_judged`、`sycophancy_assessment`。实施类不显示。
 - `consensus` 读本地状态目录（`--state-dir` 可改）里各通路的附和率（跨任务类型合计），在席位行标出；附和率 ≥ 50% 且样本够的席位标「低信任」，它在表格和待执行验证清单里的结论后面带「（低信任）」。席位名按报告文件名对应通路 id 或旧名；对不上时为「无记录」。JSON 为 `seat_trust`。
 - 异议席：`review --dissent-seat ROUTE` 让该通路使用固定异议指令——只找这份改动或结论错在哪，不评价优点。它占目标席位之一（至少 2 席），不在前几名时替换最后一席；受 `--only`、`--exclude`、`--exclude-family` 约束。该席失败时由备援接替异议角色。报告头注释带「异议席」，`dispatch.json` 的结果带 `"role":"dissent"`。

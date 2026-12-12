@@ -14,6 +14,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
+    rc::Rc,
+    sync::LazyLock,
 };
 
 const LINE_TOLERANCE: u64 = 3;
@@ -28,6 +30,7 @@ struct Finding {
     scope_order: usize,
     citation_order: usize,
     titled: bool,
+    claim: Rc<Claim>,
 }
 
 pub(crate) struct RowSource {
@@ -56,6 +59,70 @@ fn summary(scope: &str, limit: usize) -> String {
 }
 fn same_path(a: &str, b: &str) -> bool {
     a == b || a.ends_with(&format!("/{b}")) || b.ends_with(&format!("/{a}"))
+}
+
+// Explicit subjects are literal, including conditions, numbers and operators.
+// Free-form headings have weaker evidence. Strip formatting, verdicts and
+// citations, but never infer equivalence merely from a common prefix.
+#[derive(PartialEq)]
+enum Claim {
+    Explicit(String),
+    Heading(String),
+    LocationOnly,
+}
+
+fn claim_key(prose: &str, evidence_table: bool) -> Claim {
+    static SUBJECT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?im)(?:^|\|)[ \t]*(?:[-*][ \t]+)?(?:\*\*)?(?:claim|主张|命题)(?:\*\*)?[ \t]*[:：][ \t]*([^\r\n]+)",
+        )
+        .unwrap()
+    });
+    if let Some(subject) = SUBJECT.captures(prose) {
+        let value = subject[1].trim();
+        let value = if prose.trim_start().starts_with('|') {
+            value
+                .split(" | ")
+                .next()
+                .unwrap()
+                .trim_end_matches('|')
+                .trim()
+        } else {
+            value
+        };
+        return Claim::Explicit(value.to_owned());
+    }
+    let first = prose.lines().next().unwrap_or_default();
+    // A table headed "location | verdict | evidence" contains no claim
+    // column. A single heading enumerating several positions likewise cannot
+    // assign its free-form description to any one of those positions.
+    if evidence_table || canary::LOCATIONS.find_iter(first).nth(1).is_some() {
+        return Claim::LocationOnly;
+    }
+    static LABELS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?ix)^\s*\#*\s*\d+[.)]\s+|\b(?:confirmed|refuted|accepted|unclear|critical|blocker|high|p[0-3])\b|确认缺陷|真问题|误报|不成立|成立|属实|确认|位置|证据").unwrap()
+    });
+    let first = canary::LOCATIONS.replace_all(first, "");
+    let normalized = LABELS.replace_all(&first, "");
+    let subject =
+        normalized.trim_matches(|c: char| c.is_whitespace() || "#:：[]【】`*|,，。-·—".contains(c));
+    match subject {
+        "" | "已有拦截" | "已拦截" => Claim::LocationOnly,
+        _ => Claim::Heading(subject.to_owned()),
+    }
+}
+
+fn compatible_claims(a: &Finding, b: &Finding) -> bool {
+    if a.seat == b.seat && a.scope_order != b.scope_order {
+        // Never let a later statement replace a different one from the same seat.
+        return a.verdict == b.verdict && a.claim == b.claim;
+    }
+    if matches!(*a.claim, Claim::Explicit(_)) || matches!(*b.claim, Claim::Explicit(_)) {
+        return a.claim == b.claim;
+    }
+    a.claim == b.claim
+        || matches!(*a.claim, Claim::LocationOnly)
+        || matches!(*b.claim, Claim::LocationOnly)
 }
 
 fn ambiguous_locations(findings: &[Finding]) -> BTreeSet<usize> {
@@ -208,6 +275,15 @@ pub(crate) fn align_reports(
     args: &Args,
     handoff: bool,
 ) -> Result<(Value, Vec<RowSource>)> {
+    align_with_workspace(reports, args, handoff, None)
+}
+
+pub(crate) fn align_with_workspace(
+    reports: &[(String, String)],
+    args: &Args,
+    handoff: bool,
+    snapshot: Option<&[(String, String)]>,
+) -> Result<(Value, Vec<RowSource>)> {
     let mut findings = Vec::new();
     let mut unaligned = Vec::new();
     let mut seats = Vec::new();
@@ -220,6 +296,8 @@ pub(crate) fn align_reports(
             bail!("duplicate report name: {seat}");
         }
         seats.push(seat.clone());
+        let mut evidence_table = false;
+        let mut claim_column = None;
         for parsed in canary::finding_scopes(text, handoff) {
             scope_order += 1;
             if handoff {
@@ -241,6 +319,31 @@ pub(crate) fn align_reports(
                 None => canary::positive(prose),
             };
             let summary = summary(scope, if handoff { 200 } else { 120 });
+            if !prose.trim_start().starts_with('|') {
+                evidence_table = false;
+                claim_column = None;
+            } else {
+                let mut columns = prose.trim().trim_matches('|').split('|').map(str::trim);
+                if matches!(columns.next(), Some("位置" | "Location")) {
+                    claim_column = columns
+                        .clone()
+                        .position(|c| matches!(c, "命题" | "主张" | "Claim"))
+                        .map(|i| i + 1);
+                    evidence_table = matches!(columns.next(), Some("判定" | "Verdict"))
+                        && matches!(columns.next(), Some("证据" | "Evidence"))
+                        && columns.next().is_none();
+                }
+            }
+            let claim = Rc::new(
+                claim_column
+                    .and_then(|i| prose.trim().trim_matches('|').split('|').nth(i))
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map_or_else(
+                        || claim_key(prose, evidence_table),
+                        |value| Claim::Explicit(value.to_owned()),
+                    ),
+            );
             let mut located = false;
             let mut seen = BTreeSet::new();
             for capture in canary::LOCATIONS.captures_iter(scope) {
@@ -271,9 +374,11 @@ pub(crate) fn align_reports(
                     scope_order,
                     citation_order: findings.len(),
                     titled: heading.is_some(),
+                    claim: claim.clone(),
                 });
             }
-            if handoff && !located && (verdict.is_some() || heading.is_some()) {
+            let index_note = verdict.is_some() || heading.is_some() || canary::verdict_note(prose);
+            if handoff && !located && index_note {
                 // File-only citations use inline backticks outside fenced examples.
                 for token in prose.split('`').skip(1).step_by(2) {
                     if let Some(path) = file_reference(token)
@@ -289,12 +394,13 @@ pub(crate) fn align_reports(
                             scope_order,
                             citation_order: findings.len(),
                             titled: heading.is_some(),
+                            claim: claim.clone(),
                         });
                         located = true;
                     }
                 }
             }
-            if !located && (verdict.is_some() || heading.is_some()) {
+            if !located && index_note {
                 let mut entry = json!({"seat":seat,"summary":summary});
                 if handoff {
                     entry["anchors"] = json!([anchors[scope_order - 1]]);
@@ -313,8 +419,42 @@ pub(crate) fn align_reports(
     } else {
         BTreeSet::new()
     };
-    // Greedy clustering on sorted locations; a finding joins the first matching cluster.
+    // A short path cannot disambiguate two files. A unique suffix still needs
+    // a full citation in the same group before it can be grounded.
     findings.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+    let mut paths_by_name = BTreeMap::<&str, Vec<&str>>::new();
+    if let Some(files) = snapshot {
+        for (name, _) in files {
+            paths_by_name
+                .entry(name.rsplit('/').next().unwrap())
+                .or_default()
+                .push(name);
+        }
+    }
+    let align_path = |a: &str, b: &str| {
+        if snapshot.is_none() {
+            return if handoff { a == b } else { same_path(a, b) };
+        }
+        if !same_path(a, b)
+            || crate::packet::validate_relative(a).is_err()
+            || crate::packet::validate_relative(b).is_err()
+        {
+            return false;
+        }
+        let (short, full) = if a.ends_with(&format!("/{b}")) {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        let mut matches = paths_by_name
+            .get(short.rsplit('/').next().unwrap())
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|p| Path::new(p).ends_with(short));
+        let first = matches.next();
+        (a == b || first == Some(full)) && matches.next().is_none()
+    };
     let mut clusters: Vec<Vec<Finding>> = Vec::new();
     for finding in findings {
         match clusters.iter_mut().find(|c| {
@@ -331,8 +471,9 @@ pub(crate) fn align_reports(
                 });
             !separate_heading
                 && !separate_seat
-                && c.iter().any(|f| {
-                    same_path(&f.path, &finding.path)
+                && c.iter().all(|f| {
+                    align_path(&f.path, &finding.path)
+                        && compatible_claims(f, &finding)
                         && match (f.line, finding.line) {
                             (Some(a), Some(b)) => a.abs_diff(b) <= LINE_TOLERANCE,
                             (None, None) => true,
@@ -350,10 +491,7 @@ pub(crate) fn align_reports(
         .map(|cluster| {
             let mut by_seat = std::collections::BTreeMap::<&str, Option<bool>>::new();
             for f in cluster {
-                let entry = by_seat.entry(&f.seat).or_insert(None);
-                if f.verdict.is_some() {
-                    *entry = f.verdict;
-                }
+                by_seat.entry(&f.seat).or_insert(f.verdict);
             }
             let verdicts: BTreeSet<bool> = by_seat.values().flatten().copied().collect();
             let kind = if verdicts.len() > 1 {
@@ -365,7 +503,9 @@ pub(crate) fn align_reports(
             } else {
                 "多家提到"
             };
-            let first = &cluster[0];
+            let first = cluster.iter().find(|f| snapshot.is_some_and(|files| {
+                files.binary_search_by(|(path, _)| path.cmp(&f.path)).is_ok()
+            })).unwrap_or(&cluster[0]);
             let representative = if handoff {
                 cluster.iter().min_by_key(|f| (!f.titled, f.scope_order, f.citation_order)).unwrap()
             } else {
@@ -375,6 +515,8 @@ pub(crate) fn align_reports(
             let mut row = json!({"kind":kind,"location":location,
                 "seats":by_seat.keys().collect::<Vec<_>>(),
                 "verdicts":by_seat.iter().map(|(s,v)|(s.to_string(),json!(v))).collect::<serde_json::Map<_,_>>(),
+                "citations":cluster.iter().map(|f| json!({"seat":f.seat,"path":f.path,
+                    "line":f.line,"end_line":f.end_line,"verdict":f.verdict})).collect::<Vec<_>>(),
                 "summary":representative.summary});
             if let Some(end) = first.end_line {
                 row["end_line"] = json!(end);
